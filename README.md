@@ -89,7 +89,7 @@ jobs:
 | `apk-path` | Yes | | Path to the APK file to upload. |
 | `upload-url` | No | `https://api.drebin451.com/v1/apps` | Drebin451 upload endpoint URL. |
 | `note` | No | | Release note attached to the uploaded version. |
-| `timeout-seconds` | No | `300` | Maximum time to allow for the upload request. |
+| `timeout-seconds` | No | `3600` | Maximum time to allow for the HTTP/2 upload request. |
 
 ## Outputs
 
@@ -106,27 +106,35 @@ jobs:
 
 ## API Contract
 
-The action sends:
+The action streams the raw APK body over HTTP/2, allowing APKs up to Drebin451's 1 GiB limit without buffering the whole file in Node.js memory. Drebin451 enables Cloud Run end-to-end HTTP/2 and its Ktor container accepts cleartext h2c behind Cloud Run's TLS terminator. A custom `upload-url` must likewise support HTTP/2 (or h2c for a local `http://` endpoint); the action deliberately does not fall back to HTTP/1 because that would restore Cloud Run's 32 MiB limit. It sends:
 
 ```text
-POST /v1/apps
+POST /v1/apps (HTTP/2)
 X-API-Key: <api-key>
-Content-Type: multipart/form-data
+Content-Type: application/vnd.android.package-archive
+Content-Length: <APK bytes>
+X-Apk-File-Name-Base64: <UTF-8 filename encoded as base64>
+X-Upload-Note-Base64: <optional UTF-8 release note encoded as base64>
 
-apk=<APK file>
-note=<optional release note>
+<raw APK bytes>
 ```
 
 The Drebin451 API returns the created app version as JSON.
 
 ## Development
 
-This action is implemented in TypeScript in `src/main.ts`. The compiled action entrypoint is committed at `dist/index.js`, so workflows that use this action do not need to run `npm install`.
+This action is implemented in TypeScript in `src/main.ts` and `src/upload.ts`. The compiled action entrypoint is committed at `dist/index.js`, so workflows that use this action do not need to run `npm install`.
 
 Install dependencies:
 
 ```bash
 npm install
+```
+
+Run the HTTP/2 streaming and boundary tests:
+
+```bash
+npm test
 ```
 
 Type-check the source:
