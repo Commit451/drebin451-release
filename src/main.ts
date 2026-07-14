@@ -1,28 +1,6 @@
-import { randomBytes } from "node:crypto";
-import { createReadStream } from "node:fs";
 import { stat } from "node:fs/promises";
-import * as http from "node:http";
-import * as https from "node:https";
-import { basename } from "node:path";
-import { URL } from "node:url";
 import * as github from "./github";
-
-const APK_CONTENT_TYPE = "application/vnd.android.package-archive";
-
-type HttpResponse = {
-  statusCode: number;
-  statusMessage: string;
-  body: string;
-};
-
-type UploadOptions = {
-  apiKey: string;
-  apkPath: string;
-  apkSizeBytes: number;
-  uploadUrl: string;
-  note: string;
-  timeoutSeconds: number;
-};
+import { uploadApk } from "./upload";
 
 type AppVersionResponse = {
   id?: unknown;
@@ -40,7 +18,7 @@ async function run(): Promise<void> {
     const apkPath = github.getInput("apk-path", { required: true });
     const uploadUrl = github.getInput("upload-url") || "https://api.drebin451.com/v1/apps";
     const note = github.getInput("note");
-    const timeoutSeconds = parsePositiveInteger(github.getInput("timeout-seconds") || "300", "timeout-seconds");
+    const timeoutSeconds = parsePositiveInteger(github.getInput("timeout-seconds") || "3600", "timeout-seconds");
 
     github.setSecret(apiKey);
 
@@ -87,131 +65,6 @@ function parsePositiveInteger(value: string, inputName: string): number {
     throw new Error(`${inputName} must be a positive integer.`);
   }
   return parsed;
-}
-
-async function uploadApk(options: UploadOptions): Promise<HttpResponse> {
-  const url = new URL(options.uploadUrl);
-  const client = clientFor(url);
-  const boundary = `drebin451-${randomBytes(16).toString("hex")}`;
-  const multipart = multipartParts(boundary, options.apkPath, options.note);
-  const contentLength = multipart.note.length + multipart.fileHeader.length + options.apkSizeBytes + multipart.fileFooter.length;
-
-  return new Promise<HttpResponse>((resolve, reject) => {
-    const request = client.request(
-      url,
-      {
-        method: "POST",
-        timeout: options.timeoutSeconds * 1000,
-        headers: {
-          "Content-Type": `multipart/form-data; boundary=${boundary}`,
-          "Content-Length": String(contentLength),
-          "X-API-Key": options.apiKey,
-          "User-Agent": "drebin451-release-action",
-        },
-      },
-      (response) => {
-        const chunks: Buffer[] = [];
-
-        response.on("data", (chunk: Buffer | string) => {
-          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-        });
-
-        response.on("end", () => {
-          resolve({
-            statusCode: response.statusCode ?? 0,
-            statusMessage: response.statusMessage ?? "",
-            body: Buffer.concat(chunks).toString("utf8"),
-          });
-        });
-      },
-    );
-
-    request.setTimeout(options.timeoutSeconds * 1000, () => {
-      request.destroy(new Error(`Drebin451 upload timed out after ${options.timeoutSeconds} seconds.`));
-    });
-
-    request.on("error", reject);
-
-    void writeMultipartBody(request, options.apkPath, multipart).catch((error: unknown) => {
-      request.destroy(error instanceof Error ? error : new Error(String(error)));
-    });
-  });
-}
-
-function clientFor(url: URL): typeof http | typeof https {
-  if (url.protocol === "http:") return http;
-  if (url.protocol === "https:") return https;
-  throw new Error(`Unsupported upload-url protocol: ${url.protocol}`);
-}
-
-function multipartParts(boundary: string, apkPath: string, note: string): { note: Buffer; fileHeader: Buffer; fileFooter: Buffer } {
-  const safeFileName = escapeContentDispositionValue(basename(apkPath) || "app.apk");
-  const notePart = note
-    ? Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="note"\r\n\r\n${note}\r\n`, "utf8")
-    : Buffer.alloc(0);
-  const fileHeader = Buffer.from(
-    [
-      `--${boundary}`,
-      `Content-Disposition: form-data; name="apk"; filename="${safeFileName}"`,
-      `Content-Type: ${APK_CONTENT_TYPE}`,
-      "",
-      "",
-    ].join("\r\n"),
-    "utf8",
-  );
-  const fileFooter = Buffer.from(`\r\n--${boundary}--\r\n`, "utf8");
-
-  return { note: notePart, fileHeader, fileFooter };
-}
-
-function escapeContentDispositionValue(value: string): string {
-  return value.replace(/[\r\n]/g, " ").replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-}
-
-async function writeMultipartBody(
-  request: http.ClientRequest,
-  apkPath: string,
-  multipart: { note: Buffer; fileHeader: Buffer; fileFooter: Buffer },
-): Promise<void> {
-  await writeBuffer(request, multipart.note);
-  await writeBuffer(request, multipart.fileHeader);
-  await pipeFile(request, apkPath);
-  await writeBuffer(request, multipart.fileFooter);
-  request.end();
-}
-
-function writeBuffer(request: http.ClientRequest, buffer: Buffer): Promise<void> {
-  if (buffer.length === 0) return Promise.resolve();
-
-  return new Promise<void>((resolve, reject) => {
-    request.write(buffer, (error?: Error | null) => {
-      if (error) {
-        reject(error);
-      } else {
-        resolve();
-      }
-    });
-  });
-}
-
-function pipeFile(request: http.ClientRequest, apkPath: string): Promise<void> {
-  return new Promise<void>((resolve, reject) => {
-    const stream = createReadStream(apkPath);
-
-    const fail = (error: Error): void => {
-      stream.destroy();
-      reject(error);
-    };
-
-    request.once("error", fail);
-    stream.once("error", fail);
-    stream.once("end", () => {
-      request.off("error", fail);
-      resolve();
-    });
-
-    stream.pipe(request, { end: false });
-  });
 }
 
 async function writeOutputs(responseBody: string): Promise<void> {

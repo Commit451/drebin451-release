@@ -23,7 +23,7 @@ inputs:
   timeout-seconds:
     description: Maximum time to allow for the upload request.
     required: false
-    default: "300"
+    default: "3600"
 
 outputs:
   response-json:
