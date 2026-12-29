@@ -1,141 +1,163 @@
 # Drebin451 Release
 
-Publish one build per GitHub Actions step: an Android APK, macOS DMG, Windows installer, ZIP, or any other regular file up to 1 GiB. The default is to **append** a build without retiring any previous versions.
+Publish one or more files together as **one release of one app**. A release can contain a macOS disk image, an Android package, an iOS build and other files side by side. Download a single file or get the whole release as a ZIP. By default, each successful publish creates a release and keeps earlier releases.
 
-Create a Drebin451 API key for the account that should own the builds. In your repository, add it as an Actions secret named `DREBIN_API_KEY` under **Settings → Secrets and variables → Actions**. Build the file before the publish step. Use a trusted action ref containing the features you need; the examples use `@v1`.
+**Version 2 is a breaking change.** The examples show `@v2` (release pending). Until that tag is published, pin a reviewed commit containing this action. Use a server with the multi-file releases API.
 
-## Publish a DMG
+Create an API key for the account that should own the app and store it as the Actions secret `DREBIN_API_KEY`. Choose one stable, case-sensitive `project-id` for the app and reuse it for every platform and release. The key's owner and that literal ID determine the app, not the files, package names or version strings.
 
-Paste this step after your macOS build. Adjust `file-path` and choose a stable, case-sensitive `project-id` so files with different names go to the same project.
+## Rolling macOS, Android and iOS builds
 
-```yaml
-- name: Publish macOS build to Drebin451
-  id: drebin451
-  uses: Commit451/drebin451-release@v1
-  with:
-    api-key: ${{ secrets.DREBIN_API_KEY }}
-    file-path: dist/MyApp.dmg
-    project-id: MyApp-macOS
-    project-name: My App for macOS
-    version-name: "Build ${{ github.run_number }}"
-    note: "Commit ${{ github.sha }}"
-```
-
-Without `project-id`, the server generates one from a slug of the filename stem. A versioned filename can therefore create a new project each run. Without `version-name`, the version is named after the file, including its extension. ZIPs are uploaded as-is, never unpacked or inspected.
-
-## Publish an APK
-
-Existing `apk-path` workflows still work. Alternatively, specify **only** `file-path` with an APK. The `.apk` suffix is case-insensitive. Drebin451 parses the Android application ID, version name, version code, label and icon from the APK. Do not set `project-id`, `project-name`, or `version-name` for APKs. An explicit `icon-path` can override the launcher icon.
+Build or collect all three files on the publishing runner first. If different jobs produce the files, transfer them as workflow artifacts to one publishing job. List exact paths under `files:`; order and basenames are preserved.
 
 ```yaml
-- name: Publish APK to Drebin451
-  id: drebin451
-  uses: Commit451/drebin451-release@v1
+- name: Publish the nightly release
+  id: nightly
+  uses: Commit451/drebin451-release@v2
   with:
     api-key: ${{ secrets.DREBIN_API_KEY }}
-    apk-path: app/androidApp/build/outputs/apk/release/androidApp-release.apk
-    note: ${{ github.event.head_commit.message }}
-```
-
-## Retention and replacement
-
-Both modes are opt-in and work with APKs or other files. **Choose at most one.** For non-APKs, both require an explicit `project-id`. For APKs the manifest identifies the project. The server applies the policy to this API key owner's project only, after a successful upload. The action never issues a `DELETE`.
-
-**Keep only a rolling build:** `keep-latest: true` retires **all** previous versions in the project, including any manually uploaded builds. Use a separate project for nightlies if you want to preserve other releases.
-
-```yaml
-- name: Replace all previous macOS nightly builds
-  uses: Commit451/drebin451-release@v1
-  with:
-    api-key: ${{ secrets.DREBIN_API_KEY }}
-    file-path: dist/MyApp.dmg
-    project-id: MyApp-macOS-nightly
+    project-id: my-app-nightly
+    project-name: My App Nightly
     version-name: "Nightly ${{ github.run_number }}"
+    note: "Commit ${{ github.sha }}"
+    files: |
+      out/mac/My App.dmg
+      out/android/MyApp.apk
+      out/ios/MyApp.ipa
     keep-latest: true
 ```
 
-**Replace one build:** set `replace-version-id` to an existing version UUID, not an app ID, filename or version name. The server returns a new `version-id`, or HTTP 404 if the target is not in this owner's project. Other builds are untouched. For example, store the target UUID in the Actions variable `DREBIN_VERSION_ID`:
+`keep-latest: true` retires **all earlier releases of this app**, including manual uploads, only after the entire new release succeeds. Use a separate project ID for nightlies if you also keep stable releases. Do not run one rolling publish per platform: each would retire the preceding release.
+
+## Publish one file
+
+A single exact path uses the same input and upload protocol. This example keeps every release.
 
 ```yaml
-- name: Replace one macOS build
-  uses: Commit451/drebin451-release@v1
+- name: Publish a release
+  id: publish
+  uses: Commit451/drebin451-release@v2
   with:
     api-key: ${{ secrets.DREBIN_API_KEY }}
-    file-path: dist/MyApp.dmg
-    project-id: MyApp-macOS
-    replace-version-id: ${{ vars.DREBIN_VERSION_ID }}
+    project-id: my-app
+    version-name: "Build ${{ github.run_number }}"
+    files: out/MyApp.zip
 ```
 
-A missing or wrong `X-Upload-Policy` acknowledgement on a successful HTTP response fails the step. **Check Drebin451 before retrying:** an older server may already have appended the build without applying the requested policy. The action never retries automatically.
+## Append files to an existing release
+
+Pass the `release-id` of the release to update, plus the **same** `project-id`. For example, after the single-file step above:
+
+```yaml
+- name: Add checksums and symbols
+  id: update
+  uses: Commit451/drebin451-release@v2
+  with:
+    api-key: ${{ secrets.DREBIN_API_KEY }}
+    project-id: my-app
+    add-to-release-id: ${{ steps.publish.outputs.release-id }}
+    files: |
+      out/checksums.txt
+      out/symbols.zip
+```
+
+To **replace one file** instead, send just the replacement and specify its target file UUID as well. The example uses the first file of the single-file release above:
+
+```yaml
+- name: Replace the archive
+  uses: Commit451/drebin451-release@v2
+  with:
+    api-key: ${{ secrets.DREBIN_API_KEY }}
+    project-id: my-app
+    add-to-release-id: ${{ steps.publish.outputs.release-id }}
+    replace-file-id: ${{ fromJSON(steps.publish.outputs.files-json)[0].id }}
+    files: fixed/MyApp.zip
+```
+
+Both updates keep the release ID and return the complete file list. Omit `project-name`, `version-name` and `note` on updates. Each step is a separate transaction: to publish multiple files together or not at all, put them in the **same** step.
+
+To **replace an entire release**, use `replace-release-id` with the existing release UUID instead of `add-to-release-id`. This creates a new release ID and retires only the specified release after success. Other releases stay available.
 
 ## Inputs
 
 | Input | Description |
 | --- | --- |
-| `api-key` | Required. Use `${{ secrets.DREBIN_API_KEY }}`. |
-| `file-path` | Path to one non-empty build file, at most 1 GiB. Supply exactly one of `file-path` or `apk-path`, not a glob or directory. |
-| `apk-path` | Legacy alternative for `.apk` files. |
-| `project-id` | Non-APK only. Must match `[A-Za-z0-9][A-Za-z0-9._-]{0,99}`. Do not include `project:`. Required for either destructive mode. |
-| `project-name` | Optional non-APK project display name. Up to 128 characters, no control characters. |
-| `version-name` | Optional non-APK build name. Same limits as `project-name`. Defaults to the filename. |
-| `icon-path` | Optional project icon, e.g. `assets/icon.png`. PNG or JPEG, at most 2 MiB and 2048 × 2048 pixels. |
-| `keep-latest` | `true` retires all previous versions in this project. Default `false`. |
-| `replace-version-id` | Existing version UUID to replace. Mutually exclusive with `keep-latest: true`. |
-| `note` | Optional release note, trimmed and limited to 2,000 characters. |
-| `upload-url` | Trusted HTTP/2 upload endpoint, default `https://api.drebin451.com/v1/apps`. Do not put `keepLatest` or `replaceVersionId` in the URL. |
-| `timeout-seconds` | Positive whole seconds per request, default `3600`. |
+| `api-key` | **Required.** API key from an Actions secret. |
+| `files` | **Required.** One path or a multiline list of 1–32 exact paths, one per line. Each file must be non-empty and at most 1 GiB. |
+| `project-id` | **Required.** Stable, case-sensitive ID matching `[A-Za-z0-9][A-Za-z0-9._-]{0,99}`. Do not include the owner. |
+| `project-name` | Optional app display name. Up to 128 characters, no control characters. |
+| `version-name` | Optional release display name. Same limits as `project-name`. Use this to specify the version; no platform metadata is used to infer it. |
+| `note` | Optional UTF-8 release note, up to 2,000 characters. May span multiple lines. |
+| `icon-path` | Optional app icon. PNG or JPEG, up to 2 MiB and 2048 × 2048 pixels. |
+| `keep-latest` | `true` retires all earlier releases of this app. Default `false`. |
+| `replace-release-id` | UUID of one release to retire after creating a new release. |
+| `add-to-release-id` | UUID of an existing release to update rather than creating a release. |
+| `replace-file-id` | UUID of a file in the target release. Requires `add-to-release-id` and exactly one incoming file. |
+| `api-url` | Final trusted HTTP/2 API base, default `https://api.drebin451.com/v1`. No credentials, query string or fragment. |
+| `timeout-seconds` | Whole seconds per request, including connection setup. Default `3600`, range `1`–`2147483`. |
 
-An icon is checked locally before publishing and then uploaded in a separate request using the returned `app-id`. If this update fails, the step fails **but the build and its policy have already been applied**. The build's outputs remain available; do not blindly rerun the publish step.
+Choose at most one of `keep-latest: true`, `replace-release-id` and `add-to-release-id`. A file replacement is a modifier of `add-to-release-id` only.
 
-## Outputs
+Use regular files, not directories, symlinks or globs. Basenames must be unique ignoring case, including across directories. Use at most 255 UTF-8 bytes per basename. Avoid quotes, control characters, bidirectional formatting controls, path separators, `:`, `*`, `?`, `<`, `>`, `|`, leading or trailing whitespace, a trailing dot and reserved Windows device names such as `CON` or `NUL.txt`. Do not quote individual paths inside a multiline block; spaces inside names are literal.
 
-Use the publish step's `id` to read outputs. Pass server-provided values through `env` rather than interpolating them directly into shell code.
+The action checks the optional icon locally before publishing, then sends its original bytes in a separate request. When the app has no icon, the server may extract one from an APK. This never determines app identity or version. If the separate icon upload fails, the step fails **after** publication; the release, its policy and its outputs are already in effect.
 
-```yaml
-- name: Print uploaded version
-  env:
-    APPLICATION: ${{ steps.drebin451.outputs.application-id }}
-    VERSION: ${{ steps.drebin451.outputs.version-name }}
-    VERSION_ID: ${{ steps.drebin451.outputs.version-id }}
-  run: printf 'Uploaded %s %s (%s)\n' "$APPLICATION" "$VERSION" "$VERSION_ID"
-```
+## Outputs and downloads
 
 | Output | Description |
 | --- | --- |
-| `response-json` | Raw AppVersion JSON from the build upload, not the icon response. |
-| `version-id` | Newly created version ID, including after replacement. |
-| `app-id` | Drebin451's internal app ID. |
-| `application-id` | Android application ID or `project:<id>` for a non-APK project. |
-| `version-name` | Android versionName or the non-APK build name. |
-| `version-code` | Android versionCode; `0` for non-APKs even if omitted in JSON. |
-| `file-name` | Stored filename. |
-| `file-size-bytes` | Uploaded file size in bytes. |
+| `release-id` | UUID of the new or updated release. |
+| `app-id` | Owner-qualified app ID, `<owner>:<projectId>`. |
+| `project-id` | Stable project ID. |
+| `version-name` | Release name returned by the server. |
+| `files-json` | Complete JSON array of files, each with `id`, `fileName` and `fileSizeBytes`. Includes retained files on updates. |
+| `response-json` | Full release response JSON, not the icon response. |
+| `download-url` | Authenticated API URL for the ZIP containing all files. |
+| `file-download-urls-json` | JSON object mapping each file UUID to its authenticated API download URL. |
 
-## HTTP/2 contract and self-hosting
+Download URLs are **not public links**. They contain no credentials. Send `X-API-Key` on an authenticated `GET` to the trusted API; never put the key in a URL. Pass outputs to shell steps via `env` rather than inserting server-provided values into commands.
 
-For a self-hosted instance, set `upload-url: https://api.example.com/v1/apps` to the **final trusted endpoint**. The API key is sent in `X-API-Key` to that endpoint. Redirects are not followed. Use HTTPS; cleartext HTTP/2 (`http://`, h2c) is supported for trusted local testing only. There is no HTTP/1 fallback, to avoid Cloud Run's 32 MiB HTTP/1 limit.
+```yaml
+- name: Show the release ID and its files
+  env:
+    RELEASE: ${{ steps.publish.outputs.release-id }}
+    FILES: ${{ steps.publish.outputs.files-json }}
+  run: printf 'Release %s\n%s\n' "$RELEASE" "$FILES"
+```
 
-The action streams one raw `POST /v1/apps` with `Content-Length`, `X-API-Key`, and `X-Upload-Note-Base64`. No multipart wrapping. All `-Base64` headers use UTF-8 bytes encoded as standard base64; filename headers contain only the basename.
+## HTTP/2 contract
 
-| Build | `Content-Type` | Additional headers |
+The action opens every file before sending one streamed `POST {api-url}/releases` with `X-API-Key` and an exact `Content-Length`. The `multipart/form-data` body has UTF-8 text fields `projectId`, `projectName`, `versionName` and `note` (omitting unset fields), followed by repeated `files` parts. Each file has `Content-Type: application/octet-stream` and a raw UTF-8 basename in `filename="…"`. Files are not unpacked, inspected or buffered in full.
+
+| Operation | Query | Required response `X-Upload-Policy` |
 | --- | --- | --- |
-| APK | `application/vnd.android.package-archive` | `X-Apk-File-Name-Base64` |
-| Other | `application/octet-stream` | `X-File-Name-Base64`; optional plain `X-Project-Id`, `X-Project-Name-Base64`, `X-Version-Name-Base64` |
+| Create and keep previous releases | None | `append` |
+| Keep only this new release | `?keepLatest=true` | `keep-latest` |
+| Replace a release | `?replaceReleaseId=<uuid>` | `replace` |
+| Add files | `?addToReleaseId=<uuid>` | `add-files` |
+| Replace one file | `?addToReleaseId=<uuid>&replaceFileId=<uuid>` | `replace-file` |
 
-`?keepLatest=true` requires `X-Upload-Policy: keep-latest` in the response. `?replaceVersionId=<UUID>` requires `X-Upload-Policy: replace`. Neither is sent by default. An optional icon uses `POST /v1/apps/{appId}/icon` with raw `application/octet-stream` bytes and no upload policy. Its App JSON is not used as version output.
+The action requires a matching acknowledgement and a valid release response containing the uploaded files. It does not issue deletes, follow redirects, retry automatically or fall back to HTTP/1. **Check the release before retrying** after a timeout, connection loss or unexpected response: the server may have committed it already. Use HTTPS. Cleartext HTTP/2 is accepted only for loopback testing.
+
+Other endpoints relative to `api-url`:
+
+- `POST /apps/{appId}/icon` — optional raw icon bytes, only after release success.
+- `GET /apps/{appId}/releases/{releaseId}/files/{fileId}/download` — one file.
+- `GET /apps/{appId}/releases/{releaseId}/download` — all files as a ZIP.
 
 ## Development
 
-The action uses Node built-ins at runtime. TypeScript compiles the action into `dist/`, with `dist/index.js` as the entrypoint. Workflows do not need to install dependencies.
+Use Node.js 24. The published action uses only Node built-ins at runtime. Consumers do not need to install packages.
 
 ```bash
 npm ci
 npm run check
 npm run build
-npm test
+npm run test
+git diff --check
 ```
 
-Tests use local HTTP/2 servers and temporary files, including a subprocess running the compiled action. Rebuild before testing changes and include all generated `dist/` files with the source.
+Tests use temporary files and loopback HTTP/2 servers, including subprocesses running `dist/index.js`. Rebuild before testing and include all generated `dist/` files with the source.
 
 ## License
 

@@ -1,5 +1,5 @@
 name: Drebin451 Release
-description: Publish one APK or other build file to Drebin451 over HTTP/2.
+description: Publish one or more files together in a Drebin451 release over HTTP/2.
 author: Commit451
 branding:
   icon: upload-cloud
@@ -7,63 +7,65 @@ branding:
 
 inputs:
   api-key:
-    description: Drebin451 API key sent in the X-API-Key header. Use a repository secret.
+    description: Drebin451 API key sent in the X-API-Key header. Use an Actions secret.
     required: true
-  apk-path:
-    description: Legacy APK path. Supply exactly one of apk-path or file-path.
-    required: false
-  file-path:
-    description: Path to one build file up to 1 GiB. Files ending in .apk use the Android manifest.
-    required: false
+  files:
+    description: One exact file path or a multiline list of 1–32 paths, one per line. Unique basenames, no globs, up to 1 GiB each.
+    required: true
   project-id:
-    description: Stable, case-sensitive non-APK project ID without a prefix. Required for keep-latest or replacement on non-APKs.
-    required: false
+    description: Stable case-sensitive project ID. Start with a letter or digit and use only ASCII letters, digits, dots, underscores and hyphens (100 characters max).
+    required: true
   project-name:
-    description: Optional non-APK project display name, up to 128 characters without control characters.
+    description: Optional app display name for a new release (up to 128 characters).
     required: false
   version-name:
-    description: Non-APK build name, up to 128 characters without control characters. Defaults to the file name.
+    description: Optional display name for a new release (up to 128 characters).
+    required: false
+  note:
+    description: Optional release note for a new release.
     required: false
   icon-path:
-    description: Optional project icon (PNG or JPEG, up to 2 MiB and 2048 x 2048). Uploaded separately after the build.
+    description: Optional app icon (PNG or JPEG, at most 2 MiB and 2048 x 2048). Uploaded separately after success.
     required: false
   keep-latest:
-    description: Retire ALL previous builds of this owner's project after a successful upload. Cannot be combined with replace-version-id.
+    description: Retire all previous releases of this app after publishing the new release. Cannot be combined with other policies.
     required: false
     default: "false"
-  replace-version-id:
-    description: Replace one existing version UUID in this owner's project. Cannot be combined with keep-latest.
+  replace-release-id:
+    description: Existing release UUID to retire after publishing a new release. Cannot be combined with other policies.
     required: false
-  upload-url:
-    description: Trusted Drebin451 HTTP/2 upload endpoint. Do not put retention or replacement parameters in the URL.
+  add-to-release-id:
+    description: Existing release UUID to add files to. Omit project-name, version-name and note.
     required: false
-    default: https://api.drebin451.com/v1/apps
-  note:
-    description: Optional release note attached to the uploaded version.
+  replace-file-id:
+    description: Existing file UUID to replace. Requires add-to-release-id and exactly one incoming file.
     required: false
-    default: ""
+  api-url:
+    description: Trusted HTTP/2 API base URL, without a query or fragment.
+    required: false
+    default: https://api.drebin451.com/v1
   timeout-seconds:
     description: Maximum time in seconds for each HTTP/2 request.
     required: false
     default: "3600"
 
 outputs:
-  response-json:
-    description: Raw version JSON returned by the build upload, not the icon response.
-  version-id:
-    description: Drebin451 version ID for the new build.
+  release-id:
+    description: UUID of the created or updated release.
   app-id:
-    description: Drebin451 app ID for the project.
-  application-id:
-    description: Android application ID or project:<id> for other files.
+    description: Owner-qualified app ID returned by Drebin451.
+  project-id:
+    description: Stable project ID of the app.
   version-name:
-    description: Android versionName or the non-APK build name.
-  version-code:
-    description: Android versionCode, or 0 for non-APK builds.
-  file-name:
-    description: File name stored for the uploaded build.
-  file-size-bytes:
-    description: Size in bytes of the uploaded build.
+    description: Release display name returned by Drebin451.
+  files-json:
+    description: JSON array of all files in the release, including existing files after an update.
+  response-json:
+    description: Complete release response JSON, not the icon response.
+  download-url:
+    description: Authenticated API URL to download the release as a ZIP. No credentials included.
+  file-download-urls-json:
+    description: JSON object mapping file UUIDs to authenticated API download URLs. No credentials included.
 
 runs:
   using: node24

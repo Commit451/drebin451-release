@@ -1,198 +1,135 @@
 import { strict as assert } from "node:assert";
+import { once } from "node:events";
 import { mkdtemp, rm, truncate, writeFile } from "node:fs/promises";
-import { constants, createServer } from "node:http2";
+import { constants, createServer, ServerHttp2Stream, IncomingHttpHeaders } from "node:http2";
+import { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AddressInfo } from "node:net";
-import { after, test } from "node:test";
-import { MAX_FILE_SIZE_BYTES, uploadFile } from "./upload";
+import { test, TestContext } from "node:test";
+import { fileNameKey, filePaths, MAX_FILE_BYTES, multipart, withFiles } from "./multipart";
+import { apiBase, post } from "./upload";
 
-const tempDirectories: string[] = [];
-after(async () => {
-  await Promise.all(tempDirectories.map((directory) => rm(directory, { recursive: true, force: true })));
+test("preserves exact paths, Unicode names and the 255-byte limit", () => {
+  const name = `${"💡".repeat(63)}.gz`;
+  assert.equal(Buffer.byteLength(name), 255);
+  const paths = [`one/${name}`, "two/项目 1.zip", "other/Mixed.Case", "path with spaces/.config"];
+  assert.deepEqual(filePaths(`\n${paths.join("\r\n")}\r\n`), paths);
+  assert.throws(() => fileNameKey(`${name}x`), /255 UTF-8/);
+  assert.throws(() => filePaths("one/École.zip\ntwo/e\u0301COLE.ZIP"), /distinct/);
+  assert.throws(() => filePaths("é\nÉ"), /distinct/);
+  assert.throws(() => filePaths(""), /1–32/);
+  assert.throws(() => filePaths("**/a.bin"), /globs/);
 });
 
-test("streams a raw APK over HTTP2", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "drebin451-release-test-"));
-  tempDirectories.push(directory);
-  const filePath = join(directory, "large-app.apk");
-  const apkBytes = Buffer.from("APK-DATA-STREAMED-WITHOUT-BUFFERING");
-  await writeFile(filePath, apkBytes);
-
-  let receivedHeaders: Record<string, unknown> = {};
-  const receivedChunks: Buffer[] = [];
-  const server = createServer();
-  server.on("stream", (stream, headers) => {
-    receivedHeaders = headers;
-    stream.on("data", (chunk: Buffer) => receivedChunks.push(chunk));
-    stream.on("end", () => {
-      stream.respond({ ":status": 201, "content-type": "application/json" });
-      stream.end('{"id":"version-1"}');
-    });
-  });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-
-  try {
-    const address = server.address() as AddressInfo;
-    const response = await uploadFile({
-      apiKey: "drb_test_key",
-      filePath,
-      fileSizeBytes: apkBytes.length,
-      uploadUrl: `http://127.0.0.1:${address.port}/v1/apps?source=test`,
-      note: "Release note",
-      timeoutSeconds: 5,
-    });
-
-    assert.equal(response.statusCode, 201);
-    assert.equal(response.body, '{"id":"version-1"}');
-    assert.equal(receivedHeaders[":method"], "POST");
-    assert.equal(receivedHeaders[":path"], "/v1/apps?source=test");
-    assert.equal(receivedHeaders["x-api-key"], "drb_test_key");
-    assert.equal(receivedHeaders["content-type"], "application/vnd.android.package-archive");
-    assert.equal(receivedHeaders["content-length"], String(apkBytes.length));
-    assert.equal(receivedHeaders["x-apk-file-name-base64"], "bGFyZ2UtYXBwLmFwaw==");
-    assert.equal(receivedHeaders["x-upload-note-base64"], "UmVsZWFzZSBub3Rl");
-    assert.deepEqual(Buffer.concat(receivedChunks), apkBytes);
-  } finally {
-    await new Promise<void>((resolve, reject) => {
-      server.close((error) => (error ? reject(error) : resolve()));
-    });
+test("rejects unsafe and reserved names before opening files", () => {
+  for (const name of ["", ".", "..", "abc.", "x ", " abc", "\u00a0abc", "hi\ufeff", "x\ud800y",
+    ...[..."\"'\\/:*?<>|\0\t\r\n\x7f\u009f\u2028\u2029\u202e\u2069"].map((c) => `x${c}y`)]) {
+    assert.throws(() => fileNameKey(name), /Unsafe file name/, JSON.stringify(name));
+  }
+  for (const name of ["con", "pRn.bin", "NUL", "AUX .txt", "COM1.exe", "lpt9.zip.abc", "COM²", "LPT³", "conin$", "CONOUT$"]) {
+    assert.throws(() => fileNameKey(name), /Reserved Windows/, name);
+  }
+  for (const name of ["contest.bin", "x.NUL", "COM10.txt", "lpt", "中文", "😀.ipa"]) {
+    assert.doesNotThrow(() => fileNameKey(name), name);
   }
 });
 
-test("streams a body larger than Cloud Run's 32 MiB HTTP1 limit", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "drebin451-http2-large-test-"));
-  tempDirectories.push(directory);
-  const filePath = join(directory, "large.apk");
-  const fileSizeBytes = 32 * 1024 * 1024 + 1;
-  await writeFile(filePath, Buffer.alloc(0));
-  await truncate(filePath, fileSizeBytes);
-
-  let receivedBytes = 0;
-  let declaredBytes = 0;
-  const server = createServer();
-  server.on("stream", (stream, headers) => {
-    declaredBytes = Number(headers["content-length"]);
-    stream.on("data", (chunk: Buffer) => {
-      receivedBytes += chunk.length;
-    });
-    stream.on("end", () => {
-      stream.respond({ ":status": 200, "content-type": "application/json" });
-      stream.end("{\"ok\":true}");
-    });
-  });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-
-  try {
-    const address = server.address() as AddressInfo;
-    const response = await uploadFile({
-      apiKey: "test-key",
-      filePath,
-      fileSizeBytes,
-      uploadUrl: `http://127.0.0.1:${address.port}/v1/apps`,
-      note: "",
-      timeoutSeconds: 10,
-    });
-
-    assert.equal(response.statusCode, 200);
-    assert.ok(declaredBytes > 32 * 1024 * 1024);
-    assert.equal(receivedBytes, declaredBytes);
-  } finally {
-    await new Promise<void>((resolve, reject) => {
-      server.close((error) => (error ? reject(error) : resolve()));
-    });
+test("the API base is a trusted origin and path, never a source of policy parameters", () => {
+  assert.equal(apiBase("https://api.example.com/custom/v1///"), "https://api.example.com/custom/v1");
+  assert.equal(apiBase("http://[::1]:8080/"), "http://[::1]:8080");
+  for (const value of ["/v1", "ftp://example.org", "http://example.org/v1", "https://user:pw@example.org/v1",
+    "https:host", "https:/host", "https:////example.org", "https://@example.org",
+    "https://example.org/v1?keepLatest=true", "https://example.org/v1?%72eplaceFileId=abc",
+    "https://example.org/v1#abc", "https://example.org/v1?", "https://example.org/v1\\foo"]) {
+    assert.throws(() => apiBase(value), /api-url/);
   }
 });
 
-test("accepts exactly one GiB and cancels the file stream after an early rejection", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "drebin451-http2-exact-limit-test-"));
-  tempDirectories.push(directory);
-  const filePath = join(directory, "exactly-one-gib.apk");
-  await writeFile(filePath, Buffer.alloc(0));
-  await truncate(filePath, MAX_FILE_SIZE_BYTES);
+async function fixture(t: TestContext, size: number, respond: (stream: ServerHttp2Stream, headers: IncomingHttpHeaders) => void) {
+  const dir = await mkdtemp(join(tmpdir(), "drebin451-stream-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, "build.bin");
+  await writeFile(path, "");
+  await truncate(path, size);
+  const server = createServer();
+  server.on("stream", (stream, headers) => {
+    stream.on("error", () => {}); // Some cases deliberately abort the body.
+    respond(stream, headers);
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const apiUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
+  const options = { apiKey: "drb_test_key", apiUrl, timeoutSeconds: 10 };
+  async function send(changeSize?: number) {
+    return withFiles([path], async (files) => {
+      const body = multipart({ projectId: "Test" }, files);
+      if (changeSize !== undefined) await truncate(path, changeSize);
+      return post(options, "/releases", body, "append");
+    });
+  }
+  return { send };
+}
 
-  let receivedBytes = 0;
-  let declaredBytes = 0;
+test("streams a file larger than 32 MiB under backpressure with an exact multipart length", async (t) => {
+  const size = 32 * 1024 * 1024 + 1;
+  let received = 0;
+  let declared = 0;
+  const { send } = await fixture(t, size, (stream, headers) => {
+    declared = Number(headers["content-length"]);
+    stream.on("data", (chunk) => { received += chunk.length; });
+    stream.pause();
+    setTimeout(() => stream.resume(), 30);
+    stream.on("end", () => {
+      stream.respond({ ":status": 201, "x-upload-policy": "append" });
+      stream.end("{}");
+    });
+  });
+  assert.equal((await send()).statusCode, 201);
+  assert.ok(declared > size);
+  assert.equal(received, declared);
+});
+
+test("a reset is not a successful response even if a 201 and valid JSON arrived first", async (t) => {
+  const { send } = await fixture(t, 1, (stream) => {
+    stream.resume();
+    stream.on("end", () => {
+      stream.respond({ ":status": 201, "x-upload-policy": "append" });
+      stream.write("{}", () => stream.close(constants.NGHTTP2_CANCEL));
+    });
+  });
+  await assert.rejects(send(), /reset|closed|cancel/i);
+});
+
+test("accepts exactly 1 GiB and cancels the stream promptly on early rejection", async (t) => {
+  let received = 0;
+  let declared = 0;
   let resolveReset: (code: number) => void = () => {};
-  const reset = new Promise<number>((resolve) => {
-    resolveReset = resolve;
-  });
-  const server = createServer();
-  server.on("stream", (stream, headers) => {
-    declaredBytes = Number(headers["content-length"]);
-    stream.on("data", (chunk: Buffer) => {
-      receivedBytes += chunk.length;
-    });
+  const reset = new Promise<number>((resolve) => { resolveReset = resolve; });
+  const { send } = await fixture(t, MAX_FILE_BYTES, (stream, headers) => {
+    declared = Number(headers["content-length"]);
+    stream.on("data", (chunk) => { received += chunk.length; });
     stream.on("close", () => resolveReset(stream.rstCode));
-    stream.respond({ ":status": 413, "content-type": "text/plain" });
+    stream.respond({ ":status": 413 });
     stream.end("rejected early");
   });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-
-  try {
-    const address = server.address() as AddressInfo;
-    const response = await uploadFile({
-      apiKey: "test-key",
-      filePath,
-      fileSizeBytes: MAX_FILE_SIZE_BYTES,
-      uploadUrl: `http://127.0.0.1:${address.port}/v1/apps`,
-      note: "",
-      timeoutSeconds: 10,
-    });
-
-    assert.equal(response.statusCode, 413);
-    assert.equal(response.body, "rejected early");
-    assert.equal(declaredBytes, MAX_FILE_SIZE_BYTES);
-    const resetCode = await reset;
-    // Closing the dedicated connection may beat RST_STREAM to the server (rstCode 0).
-    // Both must close this stream promptly without sending the rest of the 1 GiB file.
-    assert.ok(resetCode === constants.NGHTTP2_CANCEL || resetCode === constants.NGHTTP2_NO_ERROR);
-    assert.ok(receivedBytes < 16 * 1024 * 1024);
-  } finally {
-    await new Promise<void>((resolve, reject) => {
-      server.close((error) => (error ? reject(error) : resolve()));
-    });
-  }
+  await assert.rejects(send(), /HTTP 413/);
+  assert.ok(declared > MAX_FILE_BYTES);
+  const code = await reset;
+  assert.ok(code === constants.NGHTTP2_CANCEL || code === constants.NGHTTP2_NO_ERROR);
+  assert.ok(received < 16 * 1024 * 1024);
 });
 
-test("an early 201 cannot mask a file that shrank before the HTTP/2 upload finished", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "drebin451-http2-short-test-"));
-  tempDirectories.push(directory);
-  const filePath = join(directory, "short.dmg");
-  await writeFile(filePath, "short");
-  const server = createServer();
-  server.on("stream", (stream) => {
-    stream.on("error", () => {}); // The deliberately short body can cause a protocol error.
-    stream.respond({ ":status": 201 });
-    stream.end("{}");
-    stream.resume();
+for (const [change, size] of [["shrinks", 1], ["grows", 1024 * 1024 + 1]] as const) {
+  test(`an early 201 cannot mask a file that ${change} during upload`, async (t) => {
+    let completed = false;
+    const { send } = await fixture(t, 1024 * 1024, (stream) => {
+      stream.once("end", () => { completed = true; });
+      stream.resume();
+      stream.respond({ ":status": 201, "x-upload-policy": "append" });
+      stream.end("{}");
+    });
+    await assert.rejects(send(size), /shrank|changed|protocol error|premature close/i);
+    assert.equal(completed, false);
   });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  try {
-    const address = server.address() as AddressInfo;
-    await assert.rejects(uploadFile({
-      apiKey: "test-key",
-      filePath,
-      fileSizeBytes: 6,
-      uploadUrl: `http://127.0.0.1:${address.port}/v1/apps`,
-      note: "",
-      timeoutSeconds: 5,
-    }), /fewer bytes|protocol error|stream closed/i);
-  } finally {
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-  }
-});
-
-test("rejects an APK larger than one GiB before opening a connection", async () => {
-  await assert.rejects(
-    uploadFile({
-      apiKey: "test-key",
-      filePath: "/does/not/matter.apk",
-      fileSizeBytes: MAX_FILE_SIZE_BYTES + 1,
-      uploadUrl: "https://example.invalid/v1/apps",
-      note: "",
-      timeoutSeconds: 10,
-    }),
-    /may not exceed 1 GiB/,
-  );
-});
+}

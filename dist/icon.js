@@ -6,9 +6,9 @@ const promises_1 = require("node:fs/promises");
 const consumers_1 = require("node:stream/consumers");
 const MAX_ICON_BYTES = 2 * 1024 * 1024;
 const MAX_ICON_DIMENSION = 2048;
-/** Preflight the small icon before publishing a build, especially when replacing older versions. */
+/** Check the small icon before publishing a release or retiring any previous releases. */
 async function readIcon(path) {
-    const file = await (0, promises_1.stat)(path);
+    const file = await (0, promises_1.lstat)(path);
     if (!file.isFile() || !file.size || file.size > MAX_ICON_BYTES) {
         throw new Error("icon-path must point to a non-empty PNG or JPEG file of at most 2 MiB.");
     }

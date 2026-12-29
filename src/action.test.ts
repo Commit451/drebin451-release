@@ -1,7 +1,8 @@
 import { strict as assert } from "node:assert";
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, readFile, rm, truncate, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, truncate, writeFile } from "node:fs/promises";
 import { createServer, IncomingHttpHeaders, sensitiveHeaders } from "node:http2";
 import { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -13,28 +14,33 @@ const oldId = "3b15bbd5-5B76-4078-84b0-db5d4839d029";
 const build = Buffer.from([0, 255, 80, 75, 3, 4, 17, 0, 42]);
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAAAAABX3VL4AAAADklEQVR42mNsYGBiYAAAApIAhOoU7S4AAAAASUVORK5CYII=", "base64");
 const jpeg = Buffer.from("/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAACAAIBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAAAP/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AP//Z", "base64");
-const version = {
+const projectId = "Desk.Dev-mac_2";
+const binary = Buffer.concat([build, Buffer.from("\r\n--not-the-boundary\r\n"), Buffer.from([0, 1, 2])]);
+const mac = { id: randomUUID(), fileName: "Build 你好.dmg", fileSizeBytes: build.length };
+const mobile = { id: randomUUID(), fileName: "App.ApK", fileSizeBytes: binary.length };
+const ios = { id: randomUUID(), fileName: "iOS 🚀.ipa", fileSizeBytes: build.length };
+const release = {
   id: "7cf44f4a-67e8-4566-894e-86fdd4c61da6",
-  appId: "owner:project:Desk.Dev-mac_2",
-  applicationId: "project:Desk.Dev-mac_2",
+  appId: `owner:${projectId}`,
+  projectId,
   versionName: "v2.1 β",
-  fileName: "Build 你好.dmg",
-  fileSizeBytes: build.length,
+  files: [mac],
 };
-const file = { "file-path": version.fileName };
-const project = { ...file, "project-id": "Desk.Dev-mac_2" };
-const base64 = (value: string) => Buffer.from(value).toString("base64");
+const single = { files: `dist/${mac.fileName}`, "project-id": projectId };
+const mixed = { ...single, files: `${single.files}\r\n${mobile.fileName}\r\n${ios.fileName}\r\n` };
 
-type Reply = { status?: number; policy?: string; body?: string; location?: string; hang?: boolean };
+type Request = { headers: IncomingHttpHeaders; body: Buffer };
+type Reply = { status?: number; policy?: string | null; body?: string; location?: string; hang?: boolean };
 
-/** Exercise the checked-in entry point with real runner-style inputs, outputs and a loopback h2c server. */
+/** Exercise the published entry point with real runner inputs/outputs and a loopback h2c server. */
 async function fixture(t: TestContext, ...replies: Reply[]) {
   const dir = await mkdtemp(join(tmpdir(), "drebin451-action-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const put = (name: string, data: Buffer = build) => writeFile(join(dir, name), data);
-  await Promise.all([put(version.fileName), put("app.apk"), put("APP.ApK"), put("icon.png", png)]);
+  await mkdir(join(dir, "dist"));
+  await Promise.all([put(single.files), put(mobile.fileName, binary), put(ios.fileName), put("icon.png", png)]);
 
-  const requests: { headers: IncomingHttpHeaders; body: Buffer }[] = [];
+  const requests: Request[] = [];
   const server = createServer();
   server.on("stream", (stream, headers) => {
     const chunks: Buffer[] = [];
@@ -47,15 +53,15 @@ async function fixture(t: TestContext, ...replies: Reply[]) {
       stream.respond({
         ":status": reply.status ?? 201,
         "content-type": "application/json",
-        ...(reply.policy && { "x-upload-policy": reply.policy }),
+        ...(reply.policy !== null && { "x-upload-policy": reply.policy ?? "append" }),
         ...(reply.location && { location: reply.location }),
       });
-      stream.end(reply.body ?? JSON.stringify(version));
+      stream.end(reply.body ?? JSON.stringify(release));
     });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
-  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/apps`;
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/custom/v1`;
 
   async function invoke(inputs: Record<string, string>) {
     const output = join(dir, "output");
@@ -63,10 +69,11 @@ async function fixture(t: TestContext, ...replies: Reply[]) {
     await Promise.all([writeFile(output, ""), writeFile(summary, "")]);
     // Do not inherit any input or secret from the shell running npm test.
     const env: NodeJS.ProcessEnv = {
+      TMPDIR: tmpdir(),
       GITHUB_OUTPUT: output,
       GITHUB_STEP_SUMMARY: summary,
       "INPUT_API-KEY": apiKey,
-      "INPUT_UPLOAD-URL": url,
+      "INPUT_API-URL": url,
       "INPUT_TIMEOUT-SECONDS": "4",
     };
     for (const [key, value] of Object.entries(inputs)) env[`INPUT_${key.toUpperCase()}`] = value;
@@ -86,184 +93,213 @@ async function fixture(t: TestContext, ...replies: Reply[]) {
   return { dir, put, requests, invoke, url };
 }
 
-test("dist: both APK inputs retain the legacy headers and all eight outputs; APK policies need no project ID", async (t) => {
-  const apk = { ...version, applicationId: "com.example.app", versionName: "1.2", versionCode: 42, fileName: "app.apk" };
-  const body = JSON.stringify(apk);
-  const { invoke, requests } = await fixture(t, { body }, { body, policy: "replace" }, { body, policy: "keep-latest" });
-  const legacy = await invoke({ "apk-path": "app.apk", note: "  Hello ☃  " });
-  assert.equal(legacy.code, 0, legacy.log);
-  assert.deepEqual(legacy.outputs, {
-    "response-json": body, "version-id": apk.id, "app-id": apk.appId, "application-id": apk.applicationId,
-    "version-name": "1.2", "version-code": "42", "file-name": "app.apk", "file-size-bytes": String(build.length),
-  });
-  assert.match(legacy.markdown, /1\.2 \(42\)/);
-  assert.equal((await invoke({ "file-path": "APP.ApK", "replace-version-id": oldId })).code, 0);
-  assert.equal((await invoke({ "apk-path": "app.apk", "keep-latest": "true" })).code, 0);
-  assert.deepEqual(requests.map((r) => r.headers[":path"]), ["/v1/apps", `/v1/apps?replaceVersionId=${oldId}`, "/v1/apps?keepLatest=true"]);
-  assert.equal(requests[0].headers["x-upload-note-base64"], base64("Hello ☃"));
-  assert.equal(requests[1].headers["x-apk-file-name-base64"], base64("APP.ApK"));
-  for (const { headers, body } of requests) {
-    assert.equal(headers[":method"], "POST");
-    assert.equal(headers["content-type"], "application/vnd.android.package-archive");
-    assert.equal(headers["x-api-key"], apiKey);
-    assert.ok(headers["x-apk-file-name-base64"]);
-    for (const name of ["x-file-name-base64", "x-project-id", "x-project-name-base64", "x-version-name-base64"]) {
-      assert.equal(headers[name], undefined);
-    }
-    assert.deepEqual(body, build);
+function assertPost({ headers, body }: Request, path: string) {
+  assert.equal(headers[":method"], "POST");
+  assert.equal(headers[":path"], `/custom/v1${path}`);
+  assert.equal(headers["x-api-key"], apiKey);
+  assert.ok(Reflect.get(headers, sensitiveHeaders)?.includes("x-api-key"));
+  assert.deepEqual(Object.keys(headers).filter((h) => h.startsWith("x-")), ["x-api-key"]);
+  assert.equal(headers["content-length"], String(body.length));
+}
+
+function assertMultipart(request: Request, path: string, fields: Record<string, string>, files: [string, Buffer][]) {
+  assertPost(request, path);
+  const match = /^multipart\/form-data; boundary=([\w-]{1,70})$/.exec(String(request.headers["content-type"]));
+  assert.ok(match);
+  const boundary = match[1];
+  const expected: Buffer[] = [];
+  for (const [key, value] of Object.entries(fields)) {
+    expected.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="${key}"\r\n` +
+      `Content-Type: text/plain; charset=utf-8\r\n\r\n${value}\r\n`));
   }
-});
+  for (const [name, bytes] of files) {
+    expected.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="files"; filename="${name}"\r\n` +
+      "Content-Type: application/octet-stream\r\n\r\n"), bytes, Buffer.from("\r\n"));
+  }
+  expected.push(Buffer.from(`--${boundary}--\r\n`));
+  assert.deepEqual(request.body, Buffer.concat(expected));
+}
 
-test("dist: an APK can override its extracted icon without changing its manifest identity", async (t) => {
-  const body = JSON.stringify({ ...version, appId: "owner:com.game", applicationId: "com.game", fileName: "app.apk" });
-  const { invoke, requests } = await fixture(t, { body }, { body: "{}" });
-  const result = await invoke({ "apk-path": "app.apk", "icon-path": "icon.png" });
-  assert.equal(result.code, 0, result.log);
-  assert.deepEqual(requests.map((r) => r.headers[":path"]), ["/v1/apps", "/v1/apps/owner:com.game/icon"]);
-  assert.deepEqual(requests[1].body, png);
-});
-
-test("dist: a DMG uses UTF-8 metadata and keepLatest, then posts a separate icon without the policy", async (t) => {
-  const { invoke, url, requests } = await fixture(t, { policy: "keep-latest" }, { status: 200, body: '{"id":"owner:project:Desk.Dev-mac_2"}' });
+test("dist: one UTF-8 multipart request publishes mixed files, then posts the unchanged icon separately", async (t) => {
+  const fields = { projectId, projectName: "Büro 🚀", versionName: release.versionName, note: "A build\n新\r\n" };
+  const files = [mac, mobile, ios];
+  const body = JSON.stringify({ ...release, files, note: fields.note, createdAt: "2026-01-02" }, null, 2);
+  const { invoke, url, requests } = await fixture(t, { policy: "keep-latest", body }, { status: 200, policy: null, body: "{}" });
   const result = await invoke({
-    ...project, "project-name": "Büro 🚀", "version-name": version.versionName, "keep-latest": "true",
-    note: "A build\n新", "icon-path": "icon.png", "upload-url": `${url}?source=ci`,
+    ...mixed, "api-url": `${url}/`, "project-name": fields.projectName, "version-name": fields.versionName,
+    note: fields.note, "icon-path": "icon.png", "keep-latest": "true",
   });
   assert.equal(result.code, 0, result.log);
+  const root = `${url}/apps/${release.appId}/releases/${release.id}`;
   assert.deepEqual(result.outputs, {
-    "response-json": JSON.stringify(version), "version-id": version.id, "app-id": version.appId,
-    "application-id": version.applicationId, "version-name": version.versionName, "version-code": "0",
-    "file-name": version.fileName, "file-size-bytes": String(build.length),
+    "response-json": body, "release-id": release.id, "app-id": release.appId, "project-id": projectId,
+    "version-name": release.versionName, "files-json": JSON.stringify(files), "download-url": `${root}/download`,
+    "file-download-urls-json": JSON.stringify(Object.fromEntries(files.map(({ id }) => [id, `${root}/files/${id}/download`]))),
   });
-  assert.match(result.markdown, /project:Desk\.Dev-mac_2/);
-  assert.doesNotMatch(result.markdown, /\(0\)/);
+  assert.match(result.markdown, /Desk\.Dev-mac_2/);
+  assert.match(result.markdown, /v2\.1 β/);
+  assert.match(result.markdown, /3 file/);
   assert.equal(requests.length, 2);
-  const [{ headers, body }, icon] = requests;
-  assert.equal(headers[":path"], "/v1/apps?source=ci&keepLatest=true");
-  assert.equal(headers["x-project-id"], "Desk.Dev-mac_2");
-  assert.equal(headers["x-project-name-base64"], base64("Büro 🚀"));
-  assert.equal(headers["x-version-name-base64"], base64(version.versionName));
-  assert.equal(headers["x-upload-note-base64"], base64("A build\n新"));
-  assert.equal(headers["x-file-name-base64"], base64(version.fileName));
-  assert.equal(headers["x-apk-file-name-base64"], undefined);
-  assert.deepEqual(body, build);
-  assert.equal(icon.headers[":path"], "/v1/apps/owner:project:Desk.Dev-mac_2/icon?source=ci");
+  assertMultipart(requests[0], "/releases?keepLatest=true", fields, [
+    [mac.fileName, build], [mobile.fileName, binary], [ios.fileName, build],
+  ]);
+  const icon = requests[1];
+  assertPost(icon, `/apps/${release.appId}/icon`);
+  assert.equal(icon.headers["content-type"], "application/octet-stream");
   assert.deepEqual(icon.body, png);
-  for (const { headers, body } of requests) {
-    assert.equal(headers[":method"], "POST");
-    assert.equal(headers["x-api-key"], apiKey);
-    assert.ok(Reflect.get(headers, sensitiveHeaders)?.includes("x-api-key"));
-    assert.equal(headers["content-length"], String(body.length));
-    assert.equal(headers["content-type"], "application/octet-stream");
-  }
-  assert.deepEqual(Object.keys(icon.headers).filter((h) => h.startsWith("x-")), ["x-api-key"]);
 });
 
-test("dist: a ZIP is opaque and lets the server derive identity and version by default", async (t) => {
-  const name = "nightly.zip";
-  const { put, invoke, requests } = await fixture(t, { body: JSON.stringify({
-    ...version, applicationId: "project:nightly", versionName: name, versionCode: 0, fileName: name,
-  }) });
-  await put(name);
-  const result = await invoke({ "file-path": name });
+test("dist: one file defaults to append, with no inferred project or version metadata", async (t) => {
+  const { invoke, requests } = await fixture(t, { body: JSON.stringify({ ...release, files: [mobile] }) });
+  const result = await invoke({ ...single, files: mobile.fileName });
   assert.equal(result.code, 0, result.log);
-  assert.equal(result.outputs["application-id"], "project:nightly");
-  assert.equal(result.outputs["version-name"], name);
-  assert.equal(result.outputs["version-code"], "0");
+  assert.equal(result.outputs["version-name"], release.versionName);
   assert.equal(requests.length, 1);
-  const [{ headers, body }] = requests;
-  assert.equal(headers[":path"], "/v1/apps");
-  assert.equal(headers["x-file-name-base64"], base64(name));
-  assert.equal(headers["content-type"], "application/octet-stream");
-  for (const key of ["x-project-id", "x-project-name-base64", "x-version-name-base64"]) assert.equal(headers[key], undefined);
-  assert.deepEqual(body, build);
+  assertMultipart(requests[0], "/releases", { projectId }, [[mobile.fileName, binary]]);
 });
 
-test("dist: project and display names accept the exact limits before UTF-8 encoding", async (t) => {
-  const { invoke, requests } = await fixture(t);
+test("dist: 32 files, literal project ID and multibyte metadata at their limits", async (t) => {
   const id = "A".repeat(100);
-  const label = "é".repeat(128);
-  const result = await invoke({ ...file, "project-id": id, "project-name": label, "version-name": label });
+  const label = "💡".repeat(128);
+  const note = "新".repeat(2000);
+  const files = Array.from({ length: 32 }, (_, i) => ({ ...mac, id: randomUUID(), fileName: `part-${i}.bin` }));
+  const body = JSON.stringify({ ...release, files, appId: `owner:${id}`, projectId: id, versionName: label });
+  const { put, invoke, requests } = await fixture(t, { body });
+  await Promise.all(files.map(({ fileName }) => put(fileName)));
+  const result = await invoke({
+    files: files.map((f) => f.fileName).join("\n"), "project-id": id, "project-name": label, "version-name": label, note,
+  });
   assert.equal(result.code, 0, result.log);
-  assert.equal(requests[0].headers["x-project-id"], id);
-  assert.equal(requests[0].headers["x-project-name-base64"], base64(label));
-  assert.equal(requests[0].headers["x-version-name-base64"], base64(label));
+  assert.equal(requests.length, 1);
+  assertMultipart(requests[0], "/releases", { projectId: id, projectName: label, versionName: label, note },
+    files.map(({ fileName }) => [fileName, build]));
 });
 
-test("dist: replace passes one exact UUID, returns the new ID or surfaces a 404 without retries", async (t) => {
-  const { invoke, requests } = await fixture(t, { policy: "replace" }, { status: 404, body: "not found" });
-  const inputs = { ...project, "keep-latest": "false", "replace-version-id": oldId };
+test("dist: replace sends one exact release UUID, returns a new ID and does not retry a 404", async (t) => {
+  const { invoke, requests } = await fixture(t, { policy: "replace" }, { status: 404, policy: null, body: "not found" });
+  const inputs = { ...single, "replace-release-id": oldId };
   const replaced = await invoke(inputs);
   assert.equal(replaced.code, 0, replaced.log);
-  assert.equal(replaced.outputs["version-id"], version.id);
+  assert.equal(replaced.outputs["release-id"], release.id);
   const missing = await invoke(inputs);
   assert.equal(missing.code, 1);
   assert.match(missing.log, /HTTP 404/);
   assert.doesNotMatch(missing.log, /X-Upload-Policy/);
+  assert.deepEqual(missing.outputs, {});
   assert.equal(requests.length, 2);
-  for (const { headers } of requests) {
-    assert.equal(headers[":method"], "POST");
-    assert.equal(headers[":path"], `/v1/apps?replaceVersionId=${oldId}`);
+  for (const request of requests) {
+    assertMultipart(request, `/releases?replaceReleaseId=${oldId}`, { projectId }, [[mac.fileName, build]]);
   }
 });
 
-test("dist: missing or wrong policy acknowledgement fails even on 201, with no second request", async (t) => {
-  const { invoke, requests } = await fixture(t, {}, { policy: "keep-latest" });
-  const icon = { ...project, "icon-path": "icon.png" };
-  const latest = await invoke({ ...icon, "keep-latest": "true" });
-  const replace = await invoke({ ...icon, "replace-version-id": oldId });
-  assert.match(latest.log, /X-Upload-Policy: keep-latest/);
-  assert.match(replace.log, /X-Upload-Policy: replace/);
-  for (const result of [latest, replace]) {
+test("dist: add-files and replace-file target one release, send only new files and return the full lists", async (t) => {
+  const updated = [ios, mobile, mac];
+  const replacement = { ...ios, fileName: "Final.ipa", id: randomUUID() };
+  const replaced = [replacement, mobile, mac];
+  const { put, invoke, requests } = await fixture(t,
+    { policy: "add-files", body: JSON.stringify({ ...release, files: updated }) },
+    { policy: "replace-file", body: JSON.stringify({ ...release, files: replaced }) },
+  );
+  await put(replacement.fileName);
+  const target = release.id.toUpperCase();
+  const inputs = { ...single, "add-to-release-id": target };
+  const add = await invoke({ ...inputs, files: `${mobile.fileName}\n${ios.fileName}` });
+  const replace = await invoke({ ...inputs, files: replacement.fileName, "replace-file-id": ios.id });
+  for (const [result, files] of [[add, updated], [replace, replaced]] as const) {
+    assert.equal(result.code, 0, result.log);
+    assert.equal(result.outputs["release-id"], release.id);
+    assert.deepEqual(JSON.parse(result.outputs["files-json"]), files);
+    assert.deepEqual(JSON.parse(result.outputs["response-json"]).files, files);
+    assert.deepEqual(Object.keys(JSON.parse(result.outputs["file-download-urls-json"])), files.map((f) => f.id));
+  }
+  assert.equal(requests.length, 2);
+  const path = `/releases?addToReleaseId=${target}`;
+  assertMultipart(requests[0], path, { projectId }, [[mobile.fileName, binary], [ios.fileName, build]]);
+  assertMultipart(requests[1], `${path}&replaceFileId=${ios.id}`, { projectId }, [[replacement.fileName, build]]);
+});
+
+test("dist: all policies require exact acknowledgement on 2xx before outputs or icon upload", async (t) => {
+  const cases: [Record<string, string>, string][] = [
+    [{}, "append"], [{ "keep-latest": "true" }, "keep-latest"], [{ "replace-release-id": oldId }, "replace"],
+    [{ "add-to-release-id": release.id }, "add-files"],
+    [{ "add-to-release-id": release.id, "replace-file-id": oldId }, "replace-file"],
+  ];
+  const { invoke, requests } = await fixture(t, ...cases.map((_, i) => ({ policy: i ? "append" : null })));
+  for (const [inputs, expected] of cases) {
+    const result = await invoke({ ...single, ...inputs, "icon-path": "icon.png" });
     assert.equal(result.code, 1);
-    assert.match(result.log, /may have appended/);
+    assert.match(result.log, new RegExp(`X-Upload-Policy: ${expected}`));
+    assert.match(result.log, /before retrying/);
     assert.deepEqual(result.outputs, {});
   }
-  assert.equal(requests.length, 2);
+  assert.equal(requests.length, cases.length);
 });
 
-test("dist: an incomplete response or a replacement without a new ID is not reported as success", async (t) => {
-  const { invoke, requests } = await fixture(t, { body: '{"partial":' }, {
-    policy: "replace", body: JSON.stringify({ ...version, id: oldId.toLowerCase() }),
-  });
-  const partial = await invoke(file);
-  assert.equal(partial.code, 1);
-  assert.match(partial.log, /Invalid version JSON/);
-  const sameId = await invoke({ ...project, "replace-version-id": oldId });
-  assert.equal(sameId.code, 1);
-  assert.match(sameId.log, /new version ID/);
-  assert.equal(requests.length, 2);
+test("dist: malformed, incomplete or mismatched release responses fail without publishing outputs or an icon", async (t) => {
+  const bad = [
+    '{"partial":', "null", "[]", { ...release, id: "oops" }, { ...release, appId: "../other?keepLatest=true" },
+    { ...release, projectId: "wrong" }, { ...release, appId: "owner:other" }, { ...release, versionName: null },
+    { ...release, files: [] }, { ...release, files: [{ ...mac, fileName: "renamed.dmg" }] },
+    { ...release, files: [{ ...mac, fileName: "../unsafe" }] },
+    { ...release, files: [{ ...mac, fileSizeBytes: 1 }] }, { ...release, files: [{ ...mac, id: "abc" }] },
+  ];
+  const replies = bad.map((value) => ({ body: typeof value === "string" ? value : JSON.stringify(value) }));
+  const { invoke, requests } = await fixture(t, ...replies,
+    { policy: "replace", body: JSON.stringify({ ...release, id: oldId.toLowerCase() }) },
+    { policy: "add-files" }, { policy: "add-files", body: JSON.stringify({ ...release, files: [ios] }) },
+    { policy: "add-files", body: JSON.stringify({ ...release, files: [mac, { ...ios, id: mac.id }] }) },
+  );
+  const cases = [...bad.map(() => ({})), { "replace-release-id": oldId }, { "add-to-release-id": oldId },
+    { "add-to-release-id": release.id }, { "add-to-release-id": release.id }];
+  for (const inputs of cases) {
+    const result = await invoke({ ...single, ...inputs, "icon-path": "icon.png" });
+    assert.equal(result.code, 1, result.log);
+    assert.match(result.log, /before retrying/);
+    assert.deepEqual(result.outputs, {});
+    assert.equal(result.markdown, "");
+  }
+  assert.equal(requests.length, cases.length);
 });
 
-test("dist: local input errors never reach the network", async (t) => {
+test("dist: invalid options and any bad file in a list fail before connecting", async (t) => {
   const { dir, put, invoke, url, requests } = await fixture(t);
   await put("empty", Buffer.alloc(0));
   await put("huge");
   await truncate(join(dir, "huge"), 1024 ** 3 + 1);
+  await symlink(join(dir, single.files), join(dir, "link"));
   const invalid: [Record<string, string>, RegExp][] = [
-    [{}, /exactly one/], [{ ...file, "apk-path": "app.apk" }, /exactly one/],
-    [{ "apk-path": version.fileName }, /apk-path requires/], [{ "file-path": "missing" }, /not found/],
-    [{ "file-path": "." }, /not a file/], [{ "file-path": "empty" }, /non-empty/], [{ "file-path": "huge" }, /1 GiB/],
-    [{ ...file, "api-key": "" }, /api-key/], [{ ...file, "timeout-seconds": "0" }, /timeout-seconds/],
-    [{ ...file, "api-key": "bad\nkey" }, /header/],
-    [{ ...file, "keep-latest": "yes" }, /true or false/], [{ ...file, "keep-latest": "true" }, /project-id/],
-    [{ ...file, "replace-version-id": oldId }, /project-id/], [{ ...project, "replace-version-id": "not-an-id" }, /UUID/],
-    [{ ...project, "keep-latest": "true", "replace-version-id": oldId }, /mutually exclusive/],
-    [{ ...file, "project-id": "project:abc" }, /project-id/], [{ ...file, "project-id": "-bad" }, /project-id/],
-    [{ ...file, "project-id": "id " }, /project-id/], [{ ...file, "project-id": "x".repeat(101) }, /project-id/],
-    [{ ...file, "project-name": "x".repeat(129) }, /project-name/], [{ ...file, "version-name": "a\nb" }, /version-name/],
-    [{ ...file, "project-name": "a\t" }, /project-name/], [{ ...file, "version-name": "x\u0081" }, /version-name/],
-    [{ ...file, "upload-url": "ftp://127.0.0.1/" }, /protocol/], [{ ...file, "upload-url": `${url}?keepLatest=true` }, /upload-url/],
-    [{ ...file, "upload-url": `${url}?x=1&%72eplaceVersionID=${oldId}` }, /upload-url/],
-    [{ ...project, "keep-latest": "true", "upload-url": `${url}?x=1;keepLatest=false` }, /upload-url/],
+    [{ files: "" }, /files/], [{ "project-id": "" }, /project-id/], [{ "api-key": "" }, /api-key/],
+    [{ "api-key": "bad\nkey" }, /header/], [{ "timeout-seconds": "0" }, /timeout-seconds/],
+    [{ "timeout-seconds": "2147484" }, /timeout-seconds/], [{ "timeout-seconds": "1.5" }, /timeout-seconds/],
+    [{ "timeout-seconds": "1e3" }, /timeout-seconds/],
+    [{ files: `${single.files}\nmissing`, "keep-latest": "true" }, /Cannot access/],
+    [{ files: `${single.files}\ndist` }, /regular file/], [{ files: "link" }, /symlink/],
+    [{ files: `${single.files}\nempty` }, /non-empty/], [{ files: `${single.files}\nhuge` }, /1 GiB/],
+    [{ files: `${single.files}\n${mac.fileName.toUpperCase()}` }, /distinct/], [{ files: "dist/*.dmg" }, /globs/],
+    [{ files: "file " }, /Unsafe/], [{ files: " foo" }, /Unsafe/], [{ files: "x\"y" }, /Unsafe/],
+    [{ files: Array.from({ length: 33 }, (_, i) => String(i)).join("\n") }, /1–32/],
+    [{ "keep-latest": "yes" }, /true or false/],
+    [{ "replace-release-id": "bad" }, /UUID/], [{ "add-to-release-id": `${oldId} ` }, /UUID/],
+    [{ "add-to-release-id": oldId, "replace-file-id": "bad" }, /UUID/],
+    [{ "keep-latest": "true", "replace-release-id": oldId }, /mutually exclusive/],
+    [{ "keep-latest": "true", "add-to-release-id": oldId }, /mutually exclusive/],
+    [{ "replace-release-id": release.id, "add-to-release-id": oldId }, /mutually exclusive/],
+    [{ "replace-file-id": oldId }, /requires add-to-release-id/],
+    [{ ...mixed, "replace-file-id": mac.id, "add-to-release-id": oldId }, /exactly one/],
+    [{ "project-id": "project:abc" }, /project-id/], [{ "project-id": "-bad" }, /project-id/],
+    [{ "project-id": "id " }, /project-id/], [{ "project-id": "x".repeat(101) }, /project-id/],
+    [{ "project-name": "x".repeat(129) }, /project-name/], [{ "version-name": "a\nb" }, /version-name/],
+    [{ "project-name": "a\t" }, /project-name/], [{ "version-name": "x\u0081" }, /version-name/],
+    [{ note: "x".repeat(2001) }, /note/], [{ "api-url": `${url}?keepLatest=true` }, /api-url/],
   ];
-  for (const name of ["project-id", "project-name", "version-name"]) {
-    invalid.push([{ "file-path": "APP.ApK", [name]: "not-allowed" }, /APK/]);
+  for (const name of ["project-name", "version-name", "note"]) {
+    invalid.push([{ "add-to-release-id": oldId, [name]: "not allowed" }, /Omit/]);
   }
   for (const [inputs, message] of invalid) {
-    const result = await invoke(inputs);
+    const result = await invoke({ ...single, ...inputs });
     assert.equal(result.code, 1, JSON.stringify(inputs));
     assert.match(result.log, message);
+    assert.deepEqual(result.outputs, {});
   }
   assert.equal(requests.length, 0);
 });
@@ -276,44 +312,48 @@ test("dist: preflights icon format, byte and dimension limits before a destructi
   oversizedJpeg.writeUInt16BE(2049, jpeg.indexOf(Buffer.from([0xff, 0xc0])) + 5);
   for (const bytes of [build, Buffer.alloc(2 * 1024 * 1024 + 1), oversizedPng, oversizedJpeg]) {
     await put("icon", bytes);
-    const result = await invoke({ ...project, "icon-path": "icon", "keep-latest": "true" });
+    const result = await invoke({ ...single, "icon-path": "icon", "keep-latest": "true" });
     assert.equal(result.code, 1);
     assert.match(result.log, /icon-path/);
   }
   assert.equal(requests.length, 0);
 });
 
-test("dist: never follows redirects, even for a JPEG icon; icon failure retains the version outputs", async (t) => {
+test("dist: never follows redirects, even for a JPEG icon; icon failure retains the release outputs", async (t) => {
   const redirect = { status: 307, location: "/never-send-keys-here" };
   const { put, invoke, requests } = await fixture(t, redirect, {}, redirect, { status: 400, body: `bad key ${apiKey}` });
   await put("logo.jpg", jpeg);
-  const first = await invoke(file);
+  const first = await invoke(single);
   assert.equal(first.code, 1);
   assert.match(first.log, /Redirects are not followed/);
-  const second = await invoke({ ...file, "icon-path": "logo.jpg" });
+  const second = await invoke({ ...single, "icon-path": "logo.jpg" });
   assert.equal(second.code, 1);
   assert.match(second.log, /already published.*icon update failed.*HTTP 307/);
-  assert.equal(second.outputs["version-id"], version.id);
+  assert.equal(second.outputs["release-id"], release.id);
   assert.deepEqual(requests[2].body, jpeg);
-  const echoed = await invoke(file);
+  const echoed = await invoke(single);
+  assert.equal(echoed.code, 1);
   assert.match(echoed.log, /bad key \*\*\*/);
-  assert.deepEqual(requests.map((r) => r.headers[":path"]), ["/v1/apps", "/v1/apps", "/v1/apps/owner:project:Desk.Dev-mac_2/icon", "/v1/apps"]);
+  assert.deepEqual(requests.map((r) => r.headers[":path"]), [
+    "/custom/v1/releases", "/custom/v1/releases", `/custom/v1/apps/${release.appId}/icon`, "/custom/v1/releases",
+  ]);
 });
 
-test("dist: never turns a server-provided appId into a URL for the icon", async (t) => {
-  const { invoke, requests } = await fixture(t, { body: JSON.stringify({ ...version, appId: "../other?keepLatest=true" }) });
-  const result = await invoke({ ...file, "icon-path": "icon.png" });
-  assert.equal(result.code, 1);
-  assert.match(result.log, /invalid appId/);
-  assert.equal(requests.length, 1);
+test("dist: redacts secrets echoed in a successful response, its outputs and summary", async (t) => {
+  const body = JSON.stringify({ ...release, note: apiKey, versionName: `test ${apiKey}` });
+  const { invoke } = await fixture(t, { body });
+  const result = await invoke(single);
+  assert.equal(result.code, 0, result.log);
+  assert.equal(result.outputs["version-name"], "test ***");
+  assert.equal(JSON.parse(result.outputs["response-json"]).note, "***");
 });
 
 test("dist: times out a stalled server and bounds the response buffer", async (t) => {
   const { invoke, requests } = await fixture(t, { hang: true }, { body: "x".repeat(1024 * 1024 + 1) });
-  const stalled = await invoke({ ...file, "timeout-seconds": "1" });
+  const stalled = await invoke({ ...single, "timeout-seconds": "1" });
   assert.equal(stalled.code, 1);
   assert.match(stalled.log, /timed out/);
-  const tooLarge = await invoke(file);
+  const tooLarge = await invoke(single);
   assert.equal(tooLarge.code, 1);
   assert.match(tooLarge.log, /response exceeded/);
   assert.equal(requests.length, 2);

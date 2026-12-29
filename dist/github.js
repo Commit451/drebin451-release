@@ -4,7 +4,6 @@ exports.getInput = getInput;
 exports.setSecret = setSecret;
 exports.setOutput = setOutput;
 exports.info = info;
-exports.warning = warning;
 exports.setFailed = setFailed;
 exports.appendStepSummary = appendStepSummary;
 const node_fs_1 = require("node:fs");
@@ -12,8 +11,7 @@ const promises_1 = require("node:fs/promises");
 const node_os_1 = require("node:os");
 const node_crypto_1 = require("node:crypto");
 function getInput(name, options = {}) {
-    const key = name.replace(/ /g, "_").toUpperCase();
-    const value = process.env[`INPUT_${key}`] ?? process.env[`INPUT_${key.replace(/-/g, "_")}`] ?? "";
+    const value = process.env[`INPUT_${name.toUpperCase()}`] ?? "";
     const trimmed = value.trim();
     if (options.required && !trimmed) {
         throw new Error(`Input required and not supplied: ${name}`);
@@ -27,18 +25,13 @@ function setSecret(value) {
 }
 function setOutput(name, value) {
     const outputPath = process.env.GITHUB_OUTPUT;
-    if (outputPath) {
-        const delimiter = delimiterFor(value);
-        (0, node_fs_1.appendFileSync)(outputPath, `${name}<<${delimiter}${node_os_1.EOL}${value}${node_os_1.EOL}${delimiter}${node_os_1.EOL}`);
+    if (!outputPath)
         return;
-    }
-    issueCommand("set-output", value, { name });
+    const delimiter = delimiterFor(value);
+    (0, node_fs_1.appendFileSync)(outputPath, `${name}<<${delimiter}${node_os_1.EOL}${value}${node_os_1.EOL}${delimiter}${node_os_1.EOL}`);
 }
 function info(message) {
     console.log(message.replace(/[\r\n]/g, " "));
-}
-function warning(message) {
-    issueCommand("warning", message);
 }
 function setFailed(message) {
     process.exitCode = 1;
@@ -57,17 +50,8 @@ function delimiterFor(value) {
     } while (value.includes(delimiter));
     return delimiter;
 }
-function issueCommand(command, message, properties = {}) {
-    const serializedProperties = Object.entries(properties)
-        .map(([key, value]) => `${key}=${escapeProperty(value)}`)
-        .join(",");
-    const propertySuffix = serializedProperties ? ` ${serializedProperties}` : "";
-    console.log(`::${command}${propertySuffix}::${escapeData(message)}`);
-}
-function escapeData(value) {
-    return value.replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
-}
-function escapeProperty(value) {
-    return escapeData(value).replace(/:/g, "%3A").replace(/,/g, "%2C");
+function issueCommand(command, message) {
+    const escaped = message.replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
+    console.log(`::${command}::${escaped}`);
 }
 //# sourceMappingURL=github.js.map

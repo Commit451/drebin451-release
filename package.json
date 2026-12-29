@@ -1,7 +1,7 @@
 {
   "name": "drebin451-release",
-  "version": "1.0.2",
-  "description": "GitHub Action for publishing APKs and other single-file builds to Drebin451.",
+  "version": "2.0.0",
+  "description": "GitHub Action for publishing multi-file releases to Drebin451.",
   "private": true,
   "license": "MIT",
   "scripts": {

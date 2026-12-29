@@ -28,11 +28,12 @@ jobs:
       - name: Type-check
         run: npm run check
 
-      - name: Build and check the published JavaScript
+      - name: Rebuild from scratch and check the published JavaScript
         run: |
+          rm -rf dist
           npm run build
           git diff --exit-code -- dist/
           test -z "$(git ls-files --others --exclude-standard -- dist/)"
 
-      - name: Test
-        run: npm test
+      - name: Test the HTTP/2 client and published action
+        run: npm run test
