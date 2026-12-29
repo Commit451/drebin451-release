@@ -1,117 +1,169 @@
-import { stat } from "node:fs/promises";
 import * as github from "./github";
-import { uploadApk } from "./upload";
+import { readIcon } from "./icon";
+import { FileInfo, fileNameKey, filePaths, MAX_FILE_BYTES, MAX_FILES, multipart, withFiles } from "./multipart";
+import { apiBase, post, UploadPolicy } from "./upload";
 
-type AppVersionResponse = {
-  id?: unknown;
-  appId?: unknown;
-  applicationId?: unknown;
-  versionName?: unknown;
-  versionCode?: unknown;
-  fileName?: unknown;
-  fileSizeBytes?: unknown;
+type Release = {
+  id: string;
+  appId: string;
+  projectId: string;
+  versionName: string;
+  files: (FileInfo & { id: string })[];
 };
 
-async function run(): Promise<void> {
-  try {
-    const apiKey = github.getInput("api-key", { required: true });
-    const apkPath = github.getInput("apk-path", { required: true });
-    const uploadUrl = github.getInput("upload-url") || "https://api.drebin451.com/v1/apps";
-    const note = github.getInput("note");
-    const timeoutSeconds = parsePositiveInteger(github.getInput("timeout-seconds") || "3600", "timeout-seconds");
+function isUuid(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(value);
+}
 
-    github.setSecret(apiKey);
-
-    const apkStats = await stat(apkPath).catch((error: unknown) => {
-      throw new Error(`APK file not found: ${apkPath}`, { cause: error });
-    });
-
-    if (!apkStats.isFile()) {
-      throw new Error(`APK path is not a file: ${apkPath}`);
+function releaseInputs() {
+  const raw = { trimWhitespace: false };
+  const required = { ...raw, required: true };
+  const paths = filePaths(github.getInput("files", required));
+  const fields = {
+    projectId: github.getInput("project-id", required),
+    projectName: github.getInput("project-name", raw),
+    versionName: github.getInput("version-name", raw),
+    note: github.getInput("note", raw),
+  };
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(fields.projectId)) {
+    throw new Error("project-id must match [A-Za-z0-9][A-Za-z0-9._-]{0,99} exactly.");
+  }
+  for (const [name, value] of [["project-name", fields.projectName], ["version-name", fields.versionName]]) {
+    if (/\p{Cc}/u.test(value) || [...value].length > 128) {
+      throw new Error(`${name} must be at most 128 characters and contain no control characters.`);
     }
-
-    github.info(`Uploading APK to Drebin451: ${apkPath}`);
-
-    const response = await uploadApk({
-      apiKey,
-      apkPath,
-      apkSizeBytes: apkStats.size,
-      uploadUrl,
-      note,
-      timeoutSeconds,
-    });
-
-    if (response.statusCode < 200 || response.statusCode >= 300) {
-      throw new Error(
-        [
-          `Drebin451 upload failed with HTTP ${response.statusCode} ${response.statusMessage}`.trim(),
-          response.body ? `Response body:\n${truncate(response.body)}` : "",
-        ]
-          .filter(Boolean)
-          .join("\n"),
-      );
-    }
-
-    github.info(`Drebin451 upload succeeded with HTTP ${response.statusCode}.`);
-    await writeOutputs(response.body);
-  } catch (error) {
-    github.setFailed(error instanceof Error ? error.message : String(error));
   }
+  if ([...fields.note].length > 2000) throw new Error("note must be at most 2000 characters.");
+
+  const keepLatest = github.getInput("keep-latest").toLowerCase() || "false";
+  if (keepLatest !== "true" && keepLatest !== "false") throw new Error("keep-latest must be true or false.");
+  const uuidInput = (name: string) => {
+    const value = github.getInput(name, raw);
+    if (value && !isUuid(value)) throw new Error(`${name} must be a UUID.`);
+    return value;
+  };
+  const replaceReleaseId = uuidInput("replace-release-id");
+  const addToReleaseId = uuidInput("add-to-release-id");
+  const replaceFileId = uuidInput("replace-file-id");
+  if ([keepLatest === "true", replaceReleaseId, addToReleaseId].filter(Boolean).length > 1) {
+    throw new Error("keep-latest, replace-release-id and add-to-release-id are mutually exclusive.");
+  }
+  if (replaceFileId && (!addToReleaseId || paths.length !== 1)) {
+    throw new Error("replace-file-id requires add-to-release-id and exactly one file.");
+  }
+  if (addToReleaseId && (fields.projectName || fields.versionName || fields.note)) {
+    throw new Error("Omit project-name, version-name and note when using add-to-release-id.");
+  }
+
+  const query = new URLSearchParams();
+  let policy: UploadPolicy = "append";
+  if (keepLatest === "true") {
+    query.set("keepLatest", "true");
+    policy = "keep-latest";
+  } else if (replaceReleaseId) {
+    query.set("replaceReleaseId", replaceReleaseId);
+    policy = "replace";
+  } else if (addToReleaseId) {
+    query.set("addToReleaseId", addToReleaseId);
+    if (replaceFileId) query.set("replaceFileId", replaceFileId);
+    policy = replaceFileId ? "replace-file" : "add-files";
+  }
+  const path = query.size ? `/releases?${query}` : "/releases";
+  return { paths, fields, policy, path, replaceReleaseId, addToReleaseId };
 }
 
-function parsePositiveInteger(value: string, inputName: string): number {
-  const parsed = Number(value.trim());
-  if (!Number.isInteger(parsed) || parsed <= 0) {
-    throw new Error(`${inputName} must be a positive integer.`);
-  }
-  return parsed;
-}
-
-async function writeOutputs(responseBody: string): Promise<void> {
-  github.setOutput("response-json", responseBody);
-
-  let json: AppVersionResponse;
+function parseRelease(body: string, input: ReturnType<typeof releaseInputs>, sent: FileInfo[]): Release {
+  const invalid = (reason: string) => new Error(`${reason} Check the release before retrying.`);
+  let release: Release;
   try {
-    json = JSON.parse(responseBody) as AppVersionResponse;
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    github.warning(`Upload succeeded, but the response was not valid JSON: ${message}`);
-    return;
+    release = JSON.parse(body);
+  } catch {
+    throw invalid("Invalid release JSON.");
   }
-
-  setOutputIfPresent("version-id", json.id);
-  setOutputIfPresent("app-id", json.appId);
-  setOutputIfPresent("application-id", json.applicationId);
-  setOutputIfPresent("version-name", json.versionName);
-  setOutputIfPresent("version-code", json.versionCode);
-  setOutputIfPresent("file-name", json.fileName);
-  setOutputIfPresent("file-size-bytes", json.fileSizeBytes);
-
-  const applicationId = stringValue(json.applicationId) || "unknown application";
-  const version = [stringValue(json.versionName), stringValue(json.versionCode) ? `(${stringValue(json.versionCode)})` : ""]
-    .filter(Boolean)
-    .join(" ");
-
-  if (json.applicationId) {
-    github.info(`Uploaded ${applicationId}${version ? ` ${version}` : ""}.`);
+  if (!release || !isUuid(release.id) || typeof release.versionName !== "string" ||
+      release.projectId !== input.fields.projectId || typeof release.appId !== "string" ||
+      !/^[A-Za-z0-9_-][A-Za-z0-9._@-]*:[A-Za-z0-9._-]+$/.test(release.appId) ||
+      !release.appId.endsWith(`:${release.projectId}`)) {
+    throw invalid("Invalid release ID, app ID, project ID or version name in response.");
   }
-
-  await github.appendStepSummary(`### Drebin451 upload\n\nUploaded \`${applicationId}\`${version ? ` \`${version}\`` : ""}.\n`);
+  if (input.replaceReleaseId.toLowerCase() === release.id.toLowerCase()) {
+    throw invalid("Replacement did not return a new release ID.");
+  }
+  if (input.addToReleaseId && input.addToReleaseId.toLowerCase() !== release.id.toLowerCase()) {
+    throw invalid("Server updated an unexpected release ID.");
+  }
+  if (!Array.isArray(release.files) || release.files.length > MAX_FILES ||
+      (!input.addToReleaseId && release.files.length !== sent.length)) {
+    throw invalid("Invalid file list in release response.");
+  }
+  const ids = new Set<string>();
+  const names = new Set<string>();
+  for (const file of release.files) {
+    if (!file || !isUuid(file.id) || typeof file.fileName !== "string" || !Number.isSafeInteger(file.fileSizeBytes) ||
+        file.fileSizeBytes < 1 || file.fileSizeBytes > MAX_FILE_BYTES) {
+      throw invalid("Invalid file metadata in release response.");
+    }
+    ids.add(file.id.toLowerCase());
+    try {
+      names.add(fileNameKey(file.fileName));
+    } catch {
+      throw invalid("Unsafe file name in release response.");
+    }
+  }
+  if (ids.size !== release.files.length || names.size !== release.files.length ||
+      !sent.every(({ fileName, fileSizeBytes }) => release.files.some((file) =>
+        file.fileName === fileName && file.fileSizeBytes === fileSizeBytes))) {
+    throw invalid("Release response does not contain the expected files.");
+  }
+  return release;
 }
 
-function setOutputIfPresent(name: string, value: unknown): void {
-  if (value === undefined || value === null) return;
-  github.setOutput(name, String(value));
-}
+export async function run(apiKey: string): Promise<void> {
+  const input = releaseInputs();
+  const timeout = github.getInput("timeout-seconds") || "3600";
+  const timeoutSeconds = Number(timeout);
+  if (!/^\d+$/.test(timeout) || timeoutSeconds <= 0 || timeoutSeconds * 1000 > 0x7fffffff) {
+    throw new Error("timeout-seconds must be a positive integer no larger than 2147483.");
+  }
+  const apiUrl = apiBase(github.getInput("api-url") || "https://api.drebin451.com/v1");
+  const connection = { apiKey, apiUrl, timeoutSeconds };
+  const iconPath = github.getInput("icon-path", { trimWhitespace: false });
+  const icon = iconPath ? await readIcon(iconPath) : undefined;
+  const { release, response } = await withFiles(input.paths, async (files) => {
+    const response = await post(connection, input.path, multipart(input.fields, files), input.policy);
+    return { release: parseRelease(response.body, input, files), response };
+  });
 
-function stringValue(value: unknown): string {
-  if (value === undefined || value === null) return "";
-  return String(value);
-}
+  const root = `${apiUrl}/apps/${release.appId}/releases/${release.id}`;
+  const downloads = Object.fromEntries(release.files.map(({ id }) => [id, `${root}/files/${id}/download`]));
+  const redact = (value: string) => value.replaceAll(apiKey, "***");
+  const outputs = {
+    "release-id": release.id,
+    "app-id": release.appId,
+    "project-id": release.projectId,
+    "version-name": release.versionName,
+    "files-json": JSON.stringify(release.files),
+    "response-json": response.body,
+    "download-url": `${root}/download`,
+    "file-download-urls-json": JSON.stringify(downloads),
+  };
+  for (const [name, value] of Object.entries(outputs)) github.setOutput(name, redact(value));
+  github.info(`Drebin451 release published with HTTP ${response.statusCode}.`);
+  const version = release.versionName.replace(/[\r\n`]/g, " ");
+  const count = release.files.length;
+  await github.appendStepSummary(redact(
+    `### Drebin451 release\n\n\`${release.projectId}\` · \`${version}\` · ${count} ${count === 1 ? "file" : "files"}\n\nRelease: \`${release.id}\`\n`,
+  ));
 
-function truncate(value: string, maxLength = 4096): string {
-  if (value.length <= maxLength) return value;
-  return `${value.slice(0, maxLength)}\n...truncated...`;
+  if (icon) {
+    try {
+      await post(connection, `/apps/${release.appId}/icon`, {
+        contentType: "application/octet-stream", contentLength: icon.length, chunks: [icon],
+      });
+      github.info("Updated Drebin451 app icon.");
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new Error(`Release already published, but the icon update failed: ${message}`);
+    }
+  }
 }
-
-void run();

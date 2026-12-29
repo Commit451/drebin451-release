@@ -1,178 +1,132 @@
-import { createReadStream } from "node:fs";
-import { ClientHttp2Stream, connect, constants } from "node:http2";
-import { basename } from "node:path";
-import { URL } from "node:url";
+import { validateHeaderValue } from "node:http";
+import { connect, constants, sensitiveHeaders } from "node:http2";
+import { pipeline } from "node:stream/promises";
 
-const APK_CONTENT_TYPE = "application/vnd.android.package-archive";
 const MAX_RESPONSE_BYTES = 1024 * 1024;
-export const MAX_APK_SIZE_BYTES = 1024 ** 3;
 
-export type HttpResponse = {
-  statusCode: number;
-  statusMessage: string;
-  body: string;
-};
-
-export type UploadOptions = {
+export type Connection = {
   apiKey: string;
-  apkPath: string;
-  apkSizeBytes: number;
-  uploadUrl: string;
-  note: string;
+  apiUrl: string;
   timeoutSeconds: number;
 };
 
-/** Streams the raw APK over HTTP/2 so Cloud Run does not apply its 32 MiB HTTP/1 limit. */
-export async function uploadApk(options: UploadOptions): Promise<HttpResponse> {
-  if (!Number.isSafeInteger(options.apkSizeBytes) || options.apkSizeBytes <= 0) {
-    throw new Error("The APK must be a non-empty file with a known size.");
-  }
-  if (options.apkSizeBytes > MAX_APK_SIZE_BYTES) {
-    throw new Error("APK files may not exceed 1 GiB.");
-  }
+export type RequestBody = {
+  contentType: string;
+  contentLength: number;
+  chunks: AsyncIterable<Buffer> | Buffer[];
+};
 
-  const url = new URL(options.uploadUrl);
-  if (url.protocol !== "https:" && url.protocol !== "http:") {
-    throw new Error(`Unsupported upload-url protocol: ${url.protocol}`);
-  }
+type HttpResponse = {
+  statusCode: number;
+  body: string;
+  uploadPolicy?: string;
+};
 
-  const session = connect(url.origin);
+export type UploadPolicy = "append" | "keep-latest" | "replace" | "add-files" | "replace-file";
+
+export function apiBase(value: string): string {
+  if (!URL.canParse(value) || !/^https?:\/\/[^/@?#\\\s]+(?:\/[^?#\\\s]*)?$/i.test(value)) {
+    throw new Error("api-url must be an absolute API base URL without credentials, query or fragment.");
+  }
+  const url = new URL(value);
+  const local = url.protocol === "http:" && ["127.0.0.1", "[::1]", "localhost"].includes(url.hostname);
+  if (url.protocol !== "https:" && !local) throw new Error("api-url requires HTTPS except for loopback testing.");
+  return url.href.replace(/\/+$/, "");
+}
+
+/** One HTTP/2 POST to the configured origin. No redirects, HTTP/1 fallback or automatic retry. */
+export async function post(
+  options: Connection,
+  path: string,
+  body: RequestBody,
+  expectedPolicy?: UploadPolicy,
+): Promise<HttpResponse> {
+  const response = await send(options, new URL(options.apiUrl + path), body);
+  if (response.statusCode < 200 || response.statusCode >= 300) {
+    const message = `Drebin451 upload failed with HTTP ${response.statusCode}.`;
+    if (response.statusCode >= 300 && response.statusCode < 400) {
+      throw new Error(`${message} Redirects are not followed. Set api-url to the final trusted API base.`);
+    }
+    const detail = response.body.replaceAll(options.apiKey, "***").slice(0, 4096);
+    throw new Error(detail ? `${message}\n${detail}` : message);
+  }
+  if (expectedPolicy && response.uploadPolicy !== expectedPolicy) {
+    throw new Error(`Expected X-Upload-Policy: ${expectedPolicy}. Check the release before retrying.`);
+  }
+  return response;
+}
+
+function send(options: Connection, url: URL, body: RequestBody): Promise<HttpResponse> {
+  validateHeaderValue("X-API-Key", options.apiKey);
+  const session = connect(url.origin, { settings: { enablePush: false } });
   return new Promise<HttpResponse>((resolve, reject) => {
     let settled = false;
     let bodyFinished = false;
-    let responseFinished = false;
     let response: HttpResponse | undefined;
     let statusCode = 0;
+    let uploadPolicy: string | undefined;
     let responseBytes = 0;
-    const responseChunks: Buffer[] = [];
+    const chunks: Buffer[] = [];
 
-    const finish = (error?: Error, completedResponse?: HttpResponse): void => {
+    const finish = (error?: Error): void => {
       if (settled) return;
       settled = true;
-      if (error) {
-        session.destroy(error);
-        reject(error);
-      } else {
-        session.close();
-        resolve(completedResponse as HttpResponse);
-      }
+      clearTimeout(deadline);
+      // A graceful GOAWAY can hang on outstanding writes after an early rejection.
+      if (error || !bodyFinished) session.destroy();
+      else session.close();
+      if (error) reject(error);
+      else resolve(response!);
     };
-
-    session.once("error", (error) => finish(error));
+    // Bound the entire request, including connection setup and a slowly trickling response.
+    const deadline = setTimeout(() => {
+      finish(new Error(`Drebin451 upload timed out after ${options.timeoutSeconds} seconds.`));
+    }, options.timeoutSeconds * 1000);
+    session.once("error", finish);
     const request = session.request({
       ":method": "POST",
       ":path": `${url.pathname}${url.search}`,
-      "content-type": APK_CONTENT_TYPE,
-      "content-length": String(options.apkSizeBytes),
       "x-api-key": options.apiKey,
-      "x-apk-file-name-base64": encodeHeader(basename(options.apkPath) || "app.apk"),
-      "x-upload-note-base64": encodeHeader(options.note.trim().slice(0, 2000)),
+      [sensitiveHeaders]: ["x-api-key"],
       "user-agent": "drebin451-release-action",
+      "content-type": body.contentType,
+      "content-length": String(body.contentLength),
     });
-
-    request.setTimeout(options.timeoutSeconds * 1000, () => {
-      request.destroy(new Error(`Drebin451 upload timed out after ${options.timeoutSeconds} seconds.`));
-    });
-    request.once("error", (error) => finish(error));
-    request.on("response", (headers) => {
+    request.once("error", finish);
+    request.once("response", (headers) => {
       statusCode = Number(headers[":status"] ?? 0);
+      const policy = headers["x-upload-policy"];
+      if (typeof policy === "string") uploadPolicy = policy;
     });
-    request.on("data", (chunk: Buffer | string) => {
-      const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      responseBytes += bytes.length;
+    request.on("data", (chunk: Buffer) => {
+      responseBytes += chunk.length;
       if (responseBytes > MAX_RESPONSE_BYTES) {
-        request.close(constants.NGHTTP2_CANCEL);
         finish(new Error(`Drebin451 response exceeded ${MAX_RESPONSE_BYTES} bytes.`));
         return;
       }
-      responseChunks.push(bytes);
+      chunks.push(chunk);
     });
-    request.on("end", () => {
-      responseFinished = true;
-      response = {
-        statusCode,
-        statusMessage: "",
-        body: Buffer.concat(responseChunks).toString("utf8"),
-      };
-
+    request.once("end", () => {
+      // RST_STREAM(CANCEL) can emit 'end' without an error, even after a JSON body.
+      if (request.aborted || request.rstCode !== constants.NGHTTP2_NO_ERROR) {
+        finish(new Error("Drebin451 reset the HTTP/2 stream. Check the release before retrying."));
+        return;
+      }
+      response = { statusCode, body: Buffer.concat(chunks).toString("utf8"), uploadPolicy };
       if (bodyFinished) {
-        finish(undefined, response);
+        finish();
       } else if (statusCode < 200 || statusCode >= 300) {
         request.close(constants.NGHTTP2_CANCEL);
-        finish(undefined, response);
+        finish();
       }
-      // For an early 2xx, wait for the body promise so a later disk/write failure is not masked.
+      // An early 2xx is not success until the complete body was sent.
     });
-
-    void writeUploadBody(request, options.apkPath)
-      .then(() => {
-        bodyFinished = true;
-        if (responseFinished) finish(undefined, response);
-      })
-      .catch((error: unknown) => {
-        const uploadError = error instanceof Error ? error : new Error(String(error));
-        if (settled) return;
-        request.destroy(uploadError);
-        if (responseFinished && response && (response.statusCode < 200 || response.statusCode >= 300)) {
-          finish(undefined, response);
-        } else {
-          finish(uploadError);
-        }
-      });
-  });
-}
-
-function encodeHeader(value: string): string {
-  return Buffer.from(value, "utf8").toString("base64");
-}
-
-async function writeUploadBody(request: ClientHttp2Stream, apkPath: string): Promise<void> {
-  await pipeFile(request, apkPath);
-  await endRequest(request);
-}
-
-function endRequest(request: ClientHttp2Stream): Promise<void> {
-  return new Promise<void>((resolve, reject) => {
-    const onError = (error: Error): void => reject(error);
-    request.once("error", onError);
-    request.end(() => {
-      request.off("error", onError);
-      resolve();
+    request.once("close", () => {
+      if (!response) finish(new Error("Drebin451 closed the HTTP/2 stream before responding."));
     });
-  });
-}
-
-function pipeFile(request: ClientHttp2Stream, apkPath: string): Promise<void> {
-  return new Promise<void>((resolve, reject) => {
-    const stream = createReadStream(apkPath);
-    let finished = false;
-
-    const cleanup = (): void => {
-      request.off("error", fail);
-      request.off("aborted", requestClosed);
-      request.off("close", requestClosed);
-      stream.off("error", fail);
-    };
-    const fail = (error: Error): void => {
-      if (finished) return;
-      finished = true;
-      cleanup();
-      stream.destroy();
-      reject(error);
-    };
-    const requestClosed = (): void => fail(new Error("Drebin451 closed the HTTP/2 upload stream before the APK finished."));
-
-    request.once("error", fail);
-    request.once("aborted", requestClosed);
-    request.once("close", requestClosed);
-    stream.once("error", fail);
-    stream.once("end", () => {
-      if (finished) return;
-      finished = true;
-      cleanup();
-      resolve();
-    });
-
-    stream.pipe(request, { end: false });
+    void pipeline(body.chunks, request).then(() => {
+      bodyFinished = true;
+      if (response) finish();
+    }, finish);
   });
 }
