@@ -5,7 +5,7 @@ import { buffer } from "node:stream/consumers";
 const MAX_ICON_BYTES = 2 * 1024 * 1024;
 const MAX_ICON_DIMENSION = 2048;
 
-/** Check the small icon before publishing a release or retiring any previous releases. */
+/** Check the optional icon before sending its bytes to the icon endpoint. */
 export async function readIcon(path: string): Promise<Buffer> {
   const file = await lstat(path);
   if (!file.isFile() || !file.size || file.size > MAX_ICON_BYTES) {

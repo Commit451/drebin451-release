@@ -304,19 +304,51 @@ test("dist: invalid options and any bad file in a list fail before connecting", 
   assert.equal(requests.length, 0);
 });
 
-test("dist: preflights icon format, byte and dimension limits before a destructive upload", async (t) => {
+test("dist: invalid or missing optional artwork warns, preserves the release and sends no icon", async (t) => {
   const { put, invoke, requests } = await fixture(t);
   const oversizedPng = Buffer.from(png);
   oversizedPng.writeUInt32BE(2049, 16);
   const oversizedJpeg = Buffer.from(jpeg);
   oversizedJpeg.writeUInt16BE(2049, jpeg.indexOf(Buffer.from([0xff, 0xc0])) + 5);
-  for (const bytes of [build, Buffer.alloc(2 * 1024 * 1024 + 1), oversizedPng, oversizedJpeg]) {
-    await put("icon", bytes);
-    const result = await invoke({ ...single, "icon-path": "icon", "keep-latest": "true" });
-    assert.equal(result.code, 1);
-    assert.match(result.log, /icon-path/);
+  for (const bytes of [undefined, build, Buffer.alloc(2 * 1024 * 1024 + 1), oversizedPng, oversizedJpeg]) {
+    if (bytes) await put("icon", bytes);
+    const before = requests.length;
+    const result = await invoke({ ...single, "icon-path": "icon" });
+    assert.equal(result.code, 0, result.log);
+    assert.match(result.log, /::warning::Release published.*icon/);
+    assert.doesNotMatch(result.log, /::error::/);
+    assert.equal(result.outputs["release-id"], release.id);
+    assert.ok(result.markdown.includes(release.id));
+    assert.equal(requests.length, before + 1);
+    assertPost(requests[before], "/releases");
   }
-  assert.equal(requests.length, 0);
+});
+
+test("dist: failed icon POST warns once without leaking the response or retrying a rolling release", async (t) => {
+  const { invoke, requests } = await fixture(t, { policy: "keep-latest" },
+    { status: 500, body: `private-response ${apiKey}\n::error::untrusted` });
+  const result = await invoke({ ...single, "icon-path": "icon.png", "keep-latest": "true" });
+  assert.equal(result.code, 0);
+  assert.equal(result.log.match(/::warning::/g)?.length, 1);
+  assert.doesNotMatch(result.log, /private-response|::error::|untrusted/);
+  assert.equal(result.outputs["release-id"], release.id);
+  assert.deepEqual(JSON.parse(result.outputs["files-json"]), release.files);
+  assert.deepEqual(requests.map((r) => r.headers[":path"]), [
+    "/custom/v1/releases?keepLatest=true", `/custom/v1/apps/${release.appId}/icon`,
+  ]);
+});
+
+test("dist: an icon timeout is advisory but publication errors still fail the step", async (t) => {
+  const { invoke, requests } = await fixture(t, {}, { hang: true }, { status: 403 });
+  const result = await invoke({ ...single, "icon-path": "icon.png", "timeout-seconds": "1" });
+  assert.equal(result.code, 0);
+  assert.match(result.log, /::warning::/);
+  assert.equal(result.outputs["release-id"], release.id);
+  const failure = await invoke({ ...single, "icon-path": "missing.png" });
+  assert.equal(failure.code, 1);
+  assert.match(failure.log, /::error::.*HTTP 403/);
+  assert.deepEqual(failure.outputs, {});
+  assert.equal(requests.length, 3);
 });
 
 test("dist: never follows redirects, even for a JPEG icon; icon failure retains the release outputs", async (t) => {
@@ -327,8 +359,8 @@ test("dist: never follows redirects, even for a JPEG icon; icon failure retains 
   assert.equal(first.code, 1);
   assert.match(first.log, /Redirects are not followed/);
   const second = await invoke({ ...single, "icon-path": "logo.jpg" });
-  assert.equal(second.code, 1);
-  assert.match(second.log, /already published.*icon update failed.*HTTP 307/);
+  assert.equal(second.code, 0);
+  assert.match(second.log, /::warning::Release published.*icon/);
   assert.equal(second.outputs["release-id"], release.id);
   assert.deepEqual(requests[2].body, jpeg);
   const echoed = await invoke(single);

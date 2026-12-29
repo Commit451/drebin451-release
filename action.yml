@@ -25,7 +25,7 @@ inputs:
     description: Optional release note for a new release.
     required: false
   icon-path:
-    description: Optional app icon (PNG or JPEG, at most 2 MiB and 2048 x 2048). Uploaded separately after success.
+    description: Optional app icon (PNG or JPEG, at most 2 MiB and 2048 x 2048). Read or upload failures warn without failing the release.
     required: false
   keep-latest:
     description: Retire all previous releases of this app after publishing the new release. Cannot be combined with other policies.

@@ -36,6 +36,10 @@ export function info(message: string): void {
   console.log(message.replace(/[\r\n]/g, " "));
 }
 
+export function warning(message: string): void {
+  issueCommand("warning", message);
+}
+
 export function setFailed(message: string): void {
   process.exitCode = 1;
   issueCommand("error", message);

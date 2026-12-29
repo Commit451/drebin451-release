@@ -157,7 +157,6 @@ async function run(apiKey) {
     const apiUrl = (0, upload_1.apiBase)(github.getInput("api-url") || "https://api.drebin451.com/v1");
     const connection = { apiKey, apiUrl, timeoutSeconds };
     const iconPath = github.getInput("icon-path", { trimWhitespace: false });
-    const icon = iconPath ? await (0, icon_1.readIcon)(iconPath) : undefined;
     const { release, response } = await (0, multipart_1.withFiles)(input.paths, async (files) => {
         const response = await (0, upload_1.post)(connection, input.path, (0, multipart_1.multipart)(input.fields, files), input.policy);
         return { release: parseRelease(response.body, input, files), response };
@@ -181,16 +180,18 @@ async function run(apiKey) {
     const version = release.versionName.replace(/[\r\n`]/g, " ");
     const count = release.files.length;
     await github.appendStepSummary(redact(`### Drebin451 release\n\n\`${release.projectId}\` · \`${version}\` · ${count} ${count === 1 ? "file" : "files"}\n\nRelease: \`${release.id}\`\n`));
-    if (icon) {
+    if (iconPath) {
         try {
-            await (0, upload_1.post)(connection, `/apps/${release.appId}/icon`, {
+            const icon = await (0, icon_1.readIcon)(iconPath);
+            // Optional artwork should not consume the remainder of the release job.
+            await (0, upload_1.post)({ ...connection, timeoutSeconds: Math.min(30, timeoutSeconds) }, `/apps/${release.appId}/icon`, {
                 contentType: "application/octet-stream", contentLength: icon.length, chunks: [icon],
             });
             github.info("Updated Drebin451 app icon.");
         }
-        catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
-            throw new Error(`Release already published, but the icon update failed: ${message}`);
+        catch {
+            // File paths and HTTP error bodies may contain credentials or private identifiers.
+            github.warning("Release published, but the optional app icon could not be updated. Do not retry the release for this warning.");
         }
     }
 }

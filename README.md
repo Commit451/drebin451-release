@@ -2,7 +2,7 @@
 
 Publish one or more files together as **one release of one app**. A release can contain a macOS disk image, an Android package, an iOS build and other files side by side. Download a single file or get the whole release as a ZIP. By default, each successful publish creates a release and keeps earlier releases.
 
-**Version 2 is a breaking change.** The examples show `@v2` (release pending). Until that tag is published, pin a reviewed commit containing this action. Use a server with the multi-file releases API.
+**Version 2 is a breaking change.** Use `@v2` with a server that supports the multi-file releases API.
 
 Create an API key for the account that should own the app and store it as the Actions secret `DREBIN_API_KEY`. Choose one stable, case-sensitive `project-id` for the app and reuse it for every platform and release. The key's owner and that literal ID determine the app, not the files, package names or version strings.
 
@@ -100,7 +100,7 @@ Choose at most one of `keep-latest: true`, `replace-release-id` and `add-to-rele
 
 Use regular files, not directories, symlinks or globs. Basenames must be unique ignoring case, including across directories. Use at most 255 UTF-8 bytes per basename. Avoid quotes, control characters, bidirectional formatting controls, path separators, `:`, `*`, `?`, `<`, `>`, `|`, leading or trailing whitespace, a trailing dot and reserved Windows device names such as `CON` or `NUL.txt`. Do not quote individual paths inside a multiline block; spaces inside names are literal.
 
-The action checks the optional icon locally before publishing, then sends its original bytes in a separate request. When the app has no icon, the server may extract one from an APK. This never determines app identity or version. If the separate icon upload fails, the step fails **after** publication; the release, its policy and its outputs are already in effect.
+The optional icon is checked and sent separately **after** the server confirms the release. A missing, invalid or unreadable icon, or an error uploading it, produces a warning. The release, its retention policy and its outputs still take effect. Do not republish to fix a warning; edit the project icon separately. An APK can supply an initial icon if the project has none. Icon errors never bypass release-file validation or the server acknowledgement.
 
 ## Outputs and downloads
 

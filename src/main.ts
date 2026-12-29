@@ -128,7 +128,6 @@ export async function run(apiKey: string): Promise<void> {
   const apiUrl = apiBase(github.getInput("api-url") || "https://api.drebin451.com/v1");
   const connection = { apiKey, apiUrl, timeoutSeconds };
   const iconPath = github.getInput("icon-path", { trimWhitespace: false });
-  const icon = iconPath ? await readIcon(iconPath) : undefined;
   const { release, response } = await withFiles(input.paths, async (files) => {
     const response = await post(connection, input.path, multipart(input.fields, files), input.policy);
     return { release: parseRelease(response.body, input, files), response };
@@ -155,15 +154,17 @@ export async function run(apiKey: string): Promise<void> {
     `### Drebin451 release\n\n\`${release.projectId}\` · \`${version}\` · ${count} ${count === 1 ? "file" : "files"}\n\nRelease: \`${release.id}\`\n`,
   ));
 
-  if (icon) {
+  if (iconPath) {
     try {
-      await post(connection, `/apps/${release.appId}/icon`, {
+      const icon = await readIcon(iconPath);
+      // Optional artwork should not consume the remainder of the release job.
+      await post({ ...connection, timeoutSeconds: Math.min(30, timeoutSeconds) }, `/apps/${release.appId}/icon`, {
         contentType: "application/octet-stream", contentLength: icon.length, chunks: [icon],
       });
       github.info("Updated Drebin451 app icon.");
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      throw new Error(`Release already published, but the icon update failed: ${message}`);
+    } catch {
+      // File paths and HTTP error bodies may contain credentials or private identifiers.
+      github.warning("Release published, but the optional app icon could not be updated. Do not retry the release for this warning.");
     }
   }
 }

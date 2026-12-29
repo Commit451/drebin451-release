@@ -4,6 +4,7 @@ exports.getInput = getInput;
 exports.setSecret = setSecret;
 exports.setOutput = setOutput;
 exports.info = info;
+exports.warning = warning;
 exports.setFailed = setFailed;
 exports.appendStepSummary = appendStepSummary;
 const node_fs_1 = require("node:fs");
@@ -32,6 +33,9 @@ function setOutput(name, value) {
 }
 function info(message) {
     console.log(message.replace(/[\r\n]/g, " "));
+}
+function warning(message) {
+    issueCommand("warning", message);
 }
 function setFailed(message) {
     process.exitCode = 1;
