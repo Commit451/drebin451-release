@@ -1,178 +1,224 @@
 import { createReadStream } from "node:fs";
-import { ClientHttp2Stream, connect, constants } from "node:http2";
+import { validateHeaderValue } from "node:http";
+import { connect, constants, sensitiveHeaders } from "node:http2";
 import { basename } from "node:path";
-import { URL } from "node:url";
+import { pipeline } from "node:stream/promises";
 
 const APK_CONTENT_TYPE = "application/vnd.android.package-archive";
+const BINARY_CONTENT_TYPE = "application/octet-stream";
 const MAX_RESPONSE_BYTES = 1024 * 1024;
-export const MAX_APK_SIZE_BYTES = 1024 ** 3;
+export const MAX_FILE_SIZE_BYTES = 1024 ** 3;
 
 export type HttpResponse = {
   statusCode: number;
-  statusMessage: string;
   body: string;
+  uploadPolicy?: string;
 };
 
-export type UploadOptions = {
+type ConnectionOptions = {
   apiKey: string;
-  apkPath: string;
-  apkSizeBytes: number;
   uploadUrl: string;
-  note: string;
   timeoutSeconds: number;
 };
 
-/** Streams the raw APK over HTTP/2 so Cloud Run does not apply its 32 MiB HTTP/1 limit. */
-export async function uploadApk(options: UploadOptions): Promise<HttpResponse> {
-  if (!Number.isSafeInteger(options.apkSizeBytes) || options.apkSizeBytes <= 0) {
-    throw new Error("The APK must be a non-empty file with a known size.");
-  }
-  if (options.apkSizeBytes > MAX_APK_SIZE_BYTES) {
-    throw new Error("APK files may not exceed 1 GiB.");
-  }
+export type UploadOptions = ConnectionOptions & {
+  filePath: string;
+  fileSizeBytes: number;
+  note: string;
+  projectId?: string;
+  projectName?: string;
+  versionName?: string;
+  keepLatest?: boolean;
+  replaceVersionId?: string;
+};
 
-  const url = new URL(options.uploadUrl);
+export function isApk(path: string): boolean {
+  return path.toLowerCase().endsWith(".apk");
+}
+
+function uploadEndpoint(value: string): URL {
+  const url = new URL(value);
   if (url.protocol !== "https:" && url.protocol !== "http:") {
     throw new Error(`Unsupported upload-url protocol: ${url.protocol}`);
   }
+  if (url.username || url.password) throw new Error("Do not put credentials in upload-url.");
 
-  const session = connect(url.origin);
-  return new Promise<HttpResponse>((resolve, reject) => {
-    let settled = false;
-    let bodyFinished = false;
-    let responseFinished = false;
-    let response: HttpResponse | undefined;
-    let statusCode = 0;
-    let responseBytes = 0;
-    const responseChunks: Buffer[] = [];
-
-    const finish = (error?: Error, completedResponse?: HttpResponse): void => {
-      if (settled) return;
-      settled = true;
-      if (error) {
-        session.destroy(error);
-        reject(error);
-      } else {
-        session.close();
-        resolve(completedResponse as HttpResponse);
-      }
-    };
-
-    session.once("error", (error) => finish(error));
-    const request = session.request({
-      ":method": "POST",
-      ":path": `${url.pathname}${url.search}`,
-      "content-type": APK_CONTENT_TYPE,
-      "content-length": String(options.apkSizeBytes),
-      "x-api-key": options.apiKey,
-      "x-apk-file-name-base64": encodeHeader(basename(options.apkPath) || "app.apk"),
-      "x-upload-note-base64": encodeHeader(options.note.trim().slice(0, 2000)),
-      "user-agent": "drebin451-release-action",
-    });
-
-    request.setTimeout(options.timeoutSeconds * 1000, () => {
-      request.destroy(new Error(`Drebin451 upload timed out after ${options.timeoutSeconds} seconds.`));
-    });
-    request.once("error", (error) => finish(error));
-    request.on("response", (headers) => {
-      statusCode = Number(headers[":status"] ?? 0);
-    });
-    request.on("data", (chunk: Buffer | string) => {
-      const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      responseBytes += bytes.length;
-      if (responseBytes > MAX_RESPONSE_BYTES) {
-        request.close(constants.NGHTTP2_CANCEL);
-        finish(new Error(`Drebin451 response exceeded ${MAX_RESPONSE_BYTES} bytes.`));
-        return;
-      }
-      responseChunks.push(bytes);
-    });
-    request.on("end", () => {
-      responseFinished = true;
-      response = {
-        statusCode,
-        statusMessage: "",
-        body: Buffer.concat(responseChunks).toString("utf8"),
-      };
-
-      if (bodyFinished) {
-        finish(undefined, response);
-      } else if (statusCode < 200 || statusCode >= 300) {
-        request.close(constants.NGHTTP2_CANCEL);
-        finish(undefined, response);
-      }
-      // For an early 2xx, wait for the body promise so a later disk/write failure is not masked.
-    });
-
-    void writeUploadBody(request, options.apkPath)
-      .then(() => {
-        bodyFinished = true;
-        if (responseFinished) finish(undefined, response);
-      })
-      .catch((error: unknown) => {
-        const uploadError = error instanceof Error ? error : new Error(String(error));
-        if (settled) return;
-        request.destroy(uploadError);
-        if (responseFinished && response && (response.statusCode < 200 || response.statusCode >= 300)) {
-          finish(undefined, response);
-        } else {
-          finish(uploadError);
-        }
-      });
-  });
+  // Inspect decoded names, including duplicates and separators accepted by some proxies.
+  const params = new URLSearchParams(url.search.replaceAll(";", "&"));
+  for (const key of params.keys()) {
+    if (/^(keepLatest|replaceVersionId)$/i.test(key.trim())) {
+      throw new Error("Do not set keepLatest or replaceVersionId in upload-url. Use the action inputs instead.");
+    }
+  }
+  return url;
 }
 
 function encodeHeader(value: string): string {
   return Buffer.from(value, "utf8").toString("base64");
 }
 
-async function writeUploadBody(request: ClientHttp2Stream, apkPath: string): Promise<void> {
-  await pipeFile(request, apkPath);
-  await endRequest(request);
+function buildHeaders(options: UploadOptions): Record<string, string> {
+  const { filePath, projectId, projectName, versionName } = options;
+  const fileName = encodeHeader(basename(filePath));
+  const note = encodeHeader(options.note.trim().slice(0, 2000));
+  if (isApk(filePath)) {
+    if (projectId || projectName || versionName) {
+      throw new Error("APKs use their manifest. Do not supply project-id, project-name or version-name for an APK.");
+    }
+    return {
+      "content-type": APK_CONTENT_TYPE,
+      "x-apk-file-name-base64": fileName,
+      "x-upload-note-base64": note,
+    };
+  }
+
+  if (projectId && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(projectId)) {
+    throw new Error("project-id must match [A-Za-z0-9][A-Za-z0-9._-]{0,99} without a project: prefix.");
+  }
+  if (!projectId && (options.keepLatest || options.replaceVersionId)) {
+    throw new Error("Non-APK uploads require an explicit project-id with keep-latest or replace-version-id.");
+  }
+  const headers: Record<string, string> = {
+    "content-type": BINARY_CONTENT_TYPE,
+    "x-file-name-base64": fileName,
+    "x-upload-note-base64": note,
+  };
+  if (projectId) headers["x-project-id"] = projectId;
+  for (const [key, value] of [["project-name", projectName], ["version-name", versionName]] as const) {
+    if (!value) continue;
+    if (/\p{Cc}/u.test(value) || [...value].length > 128) {
+      throw new Error(`${key} must be at most 128 characters and contain no control characters.`);
+    }
+    headers[`x-${key}-base64`] = encodeHeader(value);
+  }
+  return headers;
 }
 
-function endRequest(request: ClientHttp2Stream): Promise<void> {
-  return new Promise<void>((resolve, reject) => {
-    const onError = (error: Error): void => reject(error);
-    request.once("error", onError);
-    request.end(() => {
-      request.off("error", onError);
-      resolve();
-    });
-  });
+export async function uploadFile(options: UploadOptions): Promise<HttpResponse> {
+  const { filePath, fileSizeBytes, keepLatest, replaceVersionId } = options;
+  if (!Number.isSafeInteger(fileSizeBytes) || fileSizeBytes <= 0) {
+    throw new Error("The build must be a non-empty file with a known size.");
+  }
+  if (fileSizeBytes > MAX_FILE_SIZE_BYTES) throw new Error("Build files may not exceed 1 GiB.");
+  if (keepLatest && replaceVersionId) throw new Error("keep-latest and replace-version-id are mutually exclusive.");
+
+  const url = uploadEndpoint(options.uploadUrl);
+  let expectedPolicy: string | undefined;
+  if (keepLatest) {
+    url.searchParams.set("keepLatest", "true");
+    expectedPolicy = "keep-latest";
+  } else if (replaceVersionId) {
+    if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(replaceVersionId)) {
+      throw new Error("replace-version-id must be an existing version UUID.");
+    }
+    url.searchParams.set("replaceVersionId", replaceVersionId);
+    expectedPolicy = "replace";
+  }
+
+  const response = await post(options, url, buildHeaders(options), filePath, fileSizeBytes);
+  const success = response.statusCode >= 200 && response.statusCode < 300;
+  if (success && expectedPolicy && response.uploadPolicy !== expectedPolicy) {
+    throw new Error(
+      `Drebin451 did not acknowledge the requested policy (expected X-Upload-Policy: ${expectedPolicy}). ` +
+      "An older server may have appended the build. Check the project before retrying.",
+    );
+  }
+  return response;
 }
 
-function pipeFile(request: ClientHttp2Stream, apkPath: string): Promise<void> {
-  return new Promise<void>((resolve, reject) => {
-    const stream = createReadStream(apkPath);
-    let finished = false;
+export async function uploadIcon(options: ConnectionOptions, appId: string, bytes: Buffer): Promise<HttpResponse> {
+  if (!/^[A-Za-z0-9_-][A-Za-z0-9._-]*(?::(?:project:)?[A-Za-z0-9_][A-Za-z0-9._-]*)?$/.test(appId)) throw new Error("Missing or invalid appId in upload response.");
+  // Start with the trusted endpoint, not a server-provided URL or the policy-bearing build URL.
+  const url = uploadEndpoint(options.uploadUrl);
+  url.pathname = `${url.pathname.replace(/\/+$/, "")}/${appId}/icon`;
+  return post(options, url, { "content-type": BINARY_CONTENT_TYPE }, bytes, bytes.length);
+}
 
-    const cleanup = (): void => {
-      request.off("error", fail);
-      request.off("aborted", requestClosed);
-      request.off("close", requestClosed);
-      stream.off("error", fail);
-    };
-    const fail = (error: Error): void => {
-      if (finished) return;
-      finished = true;
-      cleanup();
-      stream.destroy();
-      reject(error);
-    };
-    const requestClosed = (): void => fail(new Error("Drebin451 closed the HTTP/2 upload stream before the APK finished."));
+/** One raw HTTP/2 POST. No HTTP/1 fallback, redirect following or automatic retries. */
+function post(
+  options: ConnectionOptions,
+  url: URL,
+  headers: Record<string, string>,
+  body: string | Buffer,
+  size: number,
+): Promise<HttpResponse> {
+  validateHeaderValue("X-API-Key", options.apiKey);
+  const session = connect(url.origin);
+  return new Promise<HttpResponse>((resolve, reject) => {
+    let settled = false;
+    let bodyFinished = false;
+    let response: HttpResponse | undefined;
+    let statusCode = 0;
+    let uploadPolicy: string | undefined;
+    let responseBytes = 0;
+    const chunks: Buffer[] = [];
 
-    request.once("error", fail);
-    request.once("aborted", requestClosed);
-    request.once("close", requestClosed);
-    stream.once("error", fail);
-    stream.once("end", () => {
-      if (finished) return;
-      finished = true;
-      cleanup();
-      resolve();
+    const finish = (error?: Error): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(deadline);
+      if (error) {
+        session.destroy();
+        reject(error);
+      } else {
+        // A server can reject a large upload before consuming the body. A graceful
+        // GOAWAY can wait forever for the abandoned stream's outstanding writes.
+        if (bodyFinished) session.close();
+        else session.destroy();
+        resolve(response!);
+      }
+    };
+    // Bound the entire request, including connection setup and a slowly trickling response.
+    const deadline = setTimeout(() => {
+      finish(new Error(`Drebin451 upload timed out after ${options.timeoutSeconds} seconds.`));
+    }, options.timeoutSeconds * 1000);
+    session.once("error", finish);
+    const request = session.request({
+      ":method": "POST",
+      ":path": `${url.pathname}${url.search}`,
+      "x-api-key": options.apiKey,
+      [sensitiveHeaders]: ["x-api-key"],
+      "user-agent": "drebin451-release-action",
+      "content-length": String(size),
+      ...headers,
+    });
+    request.once("error", finish);
+    request.once("response", (headers) => {
+      statusCode = Number(headers[":status"] ?? 0);
+      const policy = headers["x-upload-policy"];
+      if (typeof policy === "string") uploadPolicy = policy;
+    });
+    request.on("data", (chunk: Buffer) => {
+      responseBytes += chunk.length;
+      if (responseBytes > MAX_RESPONSE_BYTES) {
+        finish(new Error(`Drebin451 response exceeded ${MAX_RESPONSE_BYTES} bytes.`));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    request.once("end", () => {
+      const body = Buffer.concat(chunks).toString("utf8").replaceAll(options.apiKey, "***");
+      response = { statusCode, body, uploadPolicy };
+      if (bodyFinished) {
+        finish();
+      } else if (statusCode < 200 || statusCode >= 300) {
+        request.close(constants.NGHTTP2_CANCEL);
+        finish();
+      }
+      // An early 2xx is not success until the file was actually sent.
+    });
+    request.once("close", () => {
+      if (!response) finish(new Error("Drebin451 closed the HTTP/2 stream before responding."));
     });
 
-    stream.pipe(request, { end: false });
+    const source = typeof body === "string" ? createReadStream(body, { end: size - 1 }) : [body];
+    void pipeline(source, request).then(() => {
+      if (!Array.isArray(source) && source.bytesRead !== size) {
+        finish(new Error("Build file changed during upload: fewer bytes than expected."));
+        return;
+      }
+      bodyFinished = true;
+      if (response) finish();
+    }, finish);
   });
 }

@@ -1,5 +1,5 @@
 name: Drebin451 Release
-description: Upload an Android APK release to Drebin451.
+description: Publish one APK or other build file to Drebin451 over HTTP/2.
 author: Commit451
 branding:
   icon: upload-cloud
@@ -7,13 +7,35 @@ branding:
 
 inputs:
   api-key:
-    description: Drebin451 API key sent in the X-API-Key header.
+    description: Drebin451 API key sent in the X-API-Key header. Use a repository secret.
     required: true
   apk-path:
-    description: Path to the APK file to upload.
-    required: true
+    description: Legacy APK path. Supply exactly one of apk-path or file-path.
+    required: false
+  file-path:
+    description: Path to one build file up to 1 GiB. Files ending in .apk use the Android manifest.
+    required: false
+  project-id:
+    description: Stable, case-sensitive non-APK project ID without a prefix. Required for keep-latest or replacement on non-APKs.
+    required: false
+  project-name:
+    description: Optional non-APK project display name, up to 128 characters without control characters.
+    required: false
+  version-name:
+    description: Non-APK build name, up to 128 characters without control characters. Defaults to the file name.
+    required: false
+  icon-path:
+    description: Optional project icon (PNG or JPEG, up to 2 MiB and 2048 x 2048). Uploaded separately after the build.
+    required: false
+  keep-latest:
+    description: Retire ALL previous builds of this owner's project after a successful upload. Cannot be combined with replace-version-id.
+    required: false
+    default: "false"
+  replace-version-id:
+    description: Replace one existing version UUID in this owner's project. Cannot be combined with keep-latest.
+    required: false
   upload-url:
-    description: Drebin451 upload endpoint URL.
+    description: Trusted Drebin451 HTTP/2 upload endpoint. Do not put retention or replacement parameters in the URL.
     required: false
     default: https://api.drebin451.com/v1/apps
   note:
@@ -21,27 +43,27 @@ inputs:
     required: false
     default: ""
   timeout-seconds:
-    description: Maximum time to allow for the upload request.
+    description: Maximum time in seconds for each HTTP/2 request.
     required: false
     default: "3600"
 
 outputs:
   response-json:
-    description: Raw JSON response returned by Drebin451.
+    description: Raw version JSON returned by the build upload, not the icon response.
   version-id:
-    description: Drebin451 version id for the uploaded APK.
+    description: Drebin451 version ID for the new build.
   app-id:
-    description: Drebin451 app id for the uploaded APK.
+    description: Drebin451 app ID for the project.
   application-id:
-    description: Android application id parsed from the APK.
+    description: Android application ID or project:<id> for other files.
   version-name:
-    description: Android versionName parsed from the APK.
+    description: Android versionName or the non-APK build name.
   version-code:
-    description: Android versionCode parsed from the APK.
+    description: Android versionCode, or 0 for non-APK builds.
   file-name:
-    description: File name stored for the uploaded APK.
+    description: File name stored for the uploaded build.
   file-size-bytes:
-    description: Size in bytes of the uploaded APK.
+    description: Size in bytes of the uploaded build.
 
 runs:
   using: node24

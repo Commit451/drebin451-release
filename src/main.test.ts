@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AddressInfo } from "node:net";
 import { after, test } from "node:test";
-import { MAX_APK_SIZE_BYTES, uploadApk } from "./upload";
+import { MAX_FILE_SIZE_BYTES, uploadFile } from "./upload";
 
 const tempDirectories: string[] = [];
 after(async () => {
@@ -15,9 +15,9 @@ after(async () => {
 test("streams a raw APK over HTTP2", async () => {
   const directory = await mkdtemp(join(tmpdir(), "drebin451-release-test-"));
   tempDirectories.push(directory);
-  const apkPath = join(directory, "large-app.apk");
+  const filePath = join(directory, "large-app.apk");
   const apkBytes = Buffer.from("APK-DATA-STREAMED-WITHOUT-BUFFERING");
-  await writeFile(apkPath, apkBytes);
+  await writeFile(filePath, apkBytes);
 
   let receivedHeaders: Record<string, unknown> = {};
   const receivedChunks: Buffer[] = [];
@@ -34,10 +34,10 @@ test("streams a raw APK over HTTP2", async () => {
 
   try {
     const address = server.address() as AddressInfo;
-    const response = await uploadApk({
+    const response = await uploadFile({
       apiKey: "drb_test_key",
-      apkPath,
-      apkSizeBytes: apkBytes.length,
+      filePath,
+      fileSizeBytes: apkBytes.length,
       uploadUrl: `http://127.0.0.1:${address.port}/v1/apps?source=test`,
       note: "Release note",
       timeoutSeconds: 5,
@@ -63,10 +63,10 @@ test("streams a raw APK over HTTP2", async () => {
 test("streams a body larger than Cloud Run's 32 MiB HTTP1 limit", async () => {
   const directory = await mkdtemp(join(tmpdir(), "drebin451-http2-large-test-"));
   tempDirectories.push(directory);
-  const apkPath = join(directory, "large.apk");
-  const apkSizeBytes = 32 * 1024 * 1024 + 1;
-  await writeFile(apkPath, Buffer.alloc(0));
-  await truncate(apkPath, apkSizeBytes);
+  const filePath = join(directory, "large.apk");
+  const fileSizeBytes = 32 * 1024 * 1024 + 1;
+  await writeFile(filePath, Buffer.alloc(0));
+  await truncate(filePath, fileSizeBytes);
 
   let receivedBytes = 0;
   let declaredBytes = 0;
@@ -85,10 +85,10 @@ test("streams a body larger than Cloud Run's 32 MiB HTTP1 limit", async () => {
 
   try {
     const address = server.address() as AddressInfo;
-    const response = await uploadApk({
+    const response = await uploadFile({
       apiKey: "test-key",
-      apkPath,
-      apkSizeBytes,
+      filePath,
+      fileSizeBytes,
       uploadUrl: `http://127.0.0.1:${address.port}/v1/apps`,
       note: "",
       timeoutSeconds: 10,
@@ -107,9 +107,9 @@ test("streams a body larger than Cloud Run's 32 MiB HTTP1 limit", async () => {
 test("accepts exactly one GiB and cancels the file stream after an early rejection", async () => {
   const directory = await mkdtemp(join(tmpdir(), "drebin451-http2-exact-limit-test-"));
   tempDirectories.push(directory);
-  const apkPath = join(directory, "exactly-one-gib.apk");
-  await writeFile(apkPath, Buffer.alloc(0));
-  await truncate(apkPath, MAX_APK_SIZE_BYTES);
+  const filePath = join(directory, "exactly-one-gib.apk");
+  await writeFile(filePath, Buffer.alloc(0));
+  await truncate(filePath, MAX_FILE_SIZE_BYTES);
 
   let receivedBytes = 0;
   let declaredBytes = 0;
@@ -131,10 +131,10 @@ test("accepts exactly one GiB and cancels the file stream after an early rejecti
 
   try {
     const address = server.address() as AddressInfo;
-    const response = await uploadApk({
+    const response = await uploadFile({
       apiKey: "test-key",
-      apkPath,
-      apkSizeBytes: MAX_APK_SIZE_BYTES,
+      filePath,
+      fileSizeBytes: MAX_FILE_SIZE_BYTES,
       uploadUrl: `http://127.0.0.1:${address.port}/v1/apps`,
       note: "",
       timeoutSeconds: 10,
@@ -142,10 +142,12 @@ test("accepts exactly one GiB and cancels the file stream after an early rejecti
 
     assert.equal(response.statusCode, 413);
     assert.equal(response.body, "rejected early");
-    assert.equal(declaredBytes, MAX_APK_SIZE_BYTES);
+    assert.equal(declaredBytes, MAX_FILE_SIZE_BYTES);
     const resetCode = await reset;
-    assert.equal(resetCode, constants.NGHTTP2_CANCEL);
-    assert.ok(receivedBytes < declaredBytes);
+    // Closing the dedicated connection may beat RST_STREAM to the server (rstCode 0).
+    // Both must close this stream promptly without sending the rest of the 1 GiB file.
+    assert.ok(resetCode === constants.NGHTTP2_CANCEL || resetCode === constants.NGHTTP2_NO_ERROR);
+    assert.ok(receivedBytes < 16 * 1024 * 1024);
   } finally {
     await new Promise<void>((resolve, reject) => {
       server.close((error) => (error ? reject(error) : resolve()));
@@ -153,12 +155,40 @@ test("accepts exactly one GiB and cancels the file stream after an early rejecti
   }
 });
 
+test("an early 201 cannot mask a file that shrank before the HTTP/2 upload finished", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "drebin451-http2-short-test-"));
+  tempDirectories.push(directory);
+  const filePath = join(directory, "short.dmg");
+  await writeFile(filePath, "short");
+  const server = createServer();
+  server.on("stream", (stream) => {
+    stream.on("error", () => {}); // The deliberately short body can cause a protocol error.
+    stream.respond({ ":status": 201 });
+    stream.end("{}");
+    stream.resume();
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const address = server.address() as AddressInfo;
+    await assert.rejects(uploadFile({
+      apiKey: "test-key",
+      filePath,
+      fileSizeBytes: 6,
+      uploadUrl: `http://127.0.0.1:${address.port}/v1/apps`,
+      note: "",
+      timeoutSeconds: 5,
+    }), /fewer bytes|protocol error|stream closed/i);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
 test("rejects an APK larger than one GiB before opening a connection", async () => {
   await assert.rejects(
-    uploadApk({
+    uploadFile({
       apiKey: "test-key",
-      apkPath: "/does/not/matter.apk",
-      apkSizeBytes: MAX_APK_SIZE_BYTES + 1,
+      filePath: "/does/not/matter.apk",
+      fileSizeBytes: MAX_FILE_SIZE_BYTES + 1,
       uploadUrl: "https://example.invalid/v1/apps",
       note: "",
       timeoutSeconds: 10,

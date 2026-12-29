@@ -5,6 +5,7 @@ import { randomBytes } from "node:crypto";
 
 type InputOptions = {
   required?: boolean;
+  trimWhitespace?: boolean;
 };
 
 export function getInput(name: string, options: InputOptions = {}): string {
@@ -16,11 +17,12 @@ export function getInput(name: string, options: InputOptions = {}): string {
     throw new Error(`Input required and not supplied: ${name}`);
   }
 
-  return trimmed;
+  return options.trimWhitespace === false ? value : trimmed;
 }
 
 export function setSecret(value: string): void {
-  issueCommand("add-mask", value);
+  // Only an Actions runner consumes this command; elsewhere it would print the key.
+  if (process.env.GITHUB_ACTIONS === "true") issueCommand("add-mask", value);
 }
 
 export function setOutput(name: string, value: string): void {
@@ -36,7 +38,7 @@ export function setOutput(name: string, value: string): void {
 }
 
 export function info(message: string): void {
-  console.log(message);
+  console.log(message.replace(/[\r\n]/g, " "));
 }
 
 export function warning(message: string): void {

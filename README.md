@@ -1,73 +1,31 @@
 # Drebin451 Release
 
-GitHub Action for uploading an Android APK release to Drebin451.
+Publish one build per GitHub Actions step: an Android APK, macOS DMG, Windows installer, ZIP, or any other regular file up to 1 GiB. The default is to **append** a build without retiring any previous versions.
 
-Drebin451 reads the Android application id, version name, version code, label, and icon from the APK. This action sends the APK file plus an optional release note to the Drebin451 upload API using the `X-API-Key` header.
+Create a Drebin451 API key for the account that should own the builds. In your repository, add it as an Actions secret named `DREBIN_API_KEY` under **Settings → Secrets and variables → Actions**. Build the file before the publish step. Use a trusted action ref containing the features you need; the examples use `@v1`.
 
-## Setup
+## Publish a DMG
 
-1. In Drebin451, create an API key for the account that should own uploaded APKs.
-2. In your GitHub repository, go to **Settings > Secrets and variables > Actions**.
-3. Add a repository secret named `DREBIN_API_KEY` with the Drebin451 API key value.
-4. Build your release APK before running this action.
-
-## Basic Usage
+Paste this step after your macOS build. Adjust `file-path` and choose a stable, case-sensitive `project-id` so files with different names go to the same project.
 
 ```yaml
-- name: Publish APK to Drebin451
+- name: Publish macOS build to Drebin451
+  id: drebin451
   uses: Commit451/drebin451-release@v1
   with:
     api-key: ${{ secrets.DREBIN_API_KEY }}
-    apk-path: app/androidApp/build/outputs/apk/release/androidApp-release.apk
-    note: ${{ github.event.head_commit.message }}
+    file-path: dist/MyApp.dmg
+    project-id: MyApp-macOS
+    project-name: My App for macOS
+    version-name: "Build ${{ github.run_number }}"
+    note: "Commit ${{ github.sha }}"
 ```
 
-For a self-hosted Drebin451 API, override `upload-url`:
+Without `project-id`, the server generates one from a slug of the filename stem. A versioned filename can therefore create a new project each run. Without `version-name`, the version is named after the file, including its extension. ZIPs are uploaded as-is, never unpacked or inspected.
 
-```yaml
-- name: Publish APK to Drebin451
-  uses: Commit451/drebin451-release@v1
-  with:
-    api-key: ${{ secrets.DREBIN_API_KEY }}
-    apk-path: app/build/outputs/apk/release/app-release.apk
-    upload-url: https://api.example.com/v1/apps
-```
+## Publish an APK
 
-## Full Example
-
-```yaml
-name: Release APK
-
-on:
-  push:
-    branches:
-      - main
-
-jobs:
-  release:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Setup Java
-        uses: actions/setup-java@v5
-        with:
-          distribution: zulu
-          java-version: "21"
-
-      - name: Build release APK
-        run: ./gradlew :app:androidApp:assembleRelease
-
-      - name: Publish APK to Drebin451
-        uses: Commit451/drebin451-release@v1
-        with:
-          api-key: ${{ secrets.DREBIN_API_KEY }}
-          apk-path: app/androidApp/build/outputs/apk/release/androidApp-release.apk
-          note: ${{ github.event.head_commit.message }}
-```
-
-## Using Outputs
+Existing `apk-path` workflows still work. Alternatively, specify **only** `file-path` with an APK. The `.apk` suffix is case-insensitive. Drebin451 parses the Android application ID, version name, version code, label and icon from the APK. Do not set `project-id`, `project-name`, or `version-name` for APKs. An explicit `icon-path` can override the launcher icon.
 
 ```yaml
 - name: Publish APK to Drebin451
@@ -76,80 +34,108 @@ jobs:
   with:
     api-key: ${{ secrets.DREBIN_API_KEY }}
     apk-path: app/androidApp/build/outputs/apk/release/androidApp-release.apk
-
-- name: Print uploaded version
-  run: echo "Uploaded ${{ steps.drebin451.outputs['application-id'] }} ${{ steps.drebin451.outputs['version-name'] }}"
+    note: ${{ github.event.head_commit.message }}
 ```
+
+## Retention and replacement
+
+Both modes are opt-in and work with APKs or other files. **Choose at most one.** For non-APKs, both require an explicit `project-id`. For APKs the manifest identifies the project. The server applies the policy to this API key owner's project only, after a successful upload. The action never issues a `DELETE`.
+
+**Keep only a rolling build:** `keep-latest: true` retires **all** previous versions in the project, including any manually uploaded builds. Use a separate project for nightlies if you want to preserve other releases.
+
+```yaml
+- name: Replace all previous macOS nightly builds
+  uses: Commit451/drebin451-release@v1
+  with:
+    api-key: ${{ secrets.DREBIN_API_KEY }}
+    file-path: dist/MyApp.dmg
+    project-id: MyApp-macOS-nightly
+    version-name: "Nightly ${{ github.run_number }}"
+    keep-latest: true
+```
+
+**Replace one build:** set `replace-version-id` to an existing version UUID, not an app ID, filename or version name. The server returns a new `version-id`, or HTTP 404 if the target is not in this owner's project. Other builds are untouched. For example, store the target UUID in the Actions variable `DREBIN_VERSION_ID`:
+
+```yaml
+- name: Replace one macOS build
+  uses: Commit451/drebin451-release@v1
+  with:
+    api-key: ${{ secrets.DREBIN_API_KEY }}
+    file-path: dist/MyApp.dmg
+    project-id: MyApp-macOS
+    replace-version-id: ${{ vars.DREBIN_VERSION_ID }}
+```
+
+A missing or wrong `X-Upload-Policy` acknowledgement on a successful HTTP response fails the step. **Check Drebin451 before retrying:** an older server may already have appended the build without applying the requested policy. The action never retries automatically.
 
 ## Inputs
 
-| Input | Required | Default | Description |
-| --- | --- | --- | --- |
-| `api-key` | Yes | | Drebin451 API key. Store it as a GitHub Actions secret. |
-| `apk-path` | Yes | | Path to the APK file to upload. |
-| `upload-url` | No | `https://api.drebin451.com/v1/apps` | Drebin451 upload endpoint URL. |
-| `note` | No | | Release note attached to the uploaded version. |
-| `timeout-seconds` | No | `3600` | Maximum time to allow for the HTTP/2 upload request. |
+| Input | Description |
+| --- | --- |
+| `api-key` | Required. Use `${{ secrets.DREBIN_API_KEY }}`. |
+| `file-path` | Path to one non-empty build file, at most 1 GiB. Supply exactly one of `file-path` or `apk-path`, not a glob or directory. |
+| `apk-path` | Legacy alternative for `.apk` files. |
+| `project-id` | Non-APK only. Must match `[A-Za-z0-9][A-Za-z0-9._-]{0,99}`. Do not include `project:`. Required for either destructive mode. |
+| `project-name` | Optional non-APK project display name. Up to 128 characters, no control characters. |
+| `version-name` | Optional non-APK build name. Same limits as `project-name`. Defaults to the filename. |
+| `icon-path` | Optional project icon, e.g. `assets/icon.png`. PNG or JPEG, at most 2 MiB and 2048 × 2048 pixels. |
+| `keep-latest` | `true` retires all previous versions in this project. Default `false`. |
+| `replace-version-id` | Existing version UUID to replace. Mutually exclusive with `keep-latest: true`. |
+| `note` | Optional release note, trimmed and limited to 2,000 characters. |
+| `upload-url` | Trusted HTTP/2 upload endpoint, default `https://api.drebin451.com/v1/apps`. Do not put `keepLatest` or `replaceVersionId` in the URL. |
+| `timeout-seconds` | Positive whole seconds per request, default `3600`. |
+
+An icon is checked locally before publishing and then uploaded in a separate request using the returned `app-id`. If this update fails, the step fails **but the build and its policy have already been applied**. The build's outputs remain available; do not blindly rerun the publish step.
 
 ## Outputs
 
-| Output | Description |
-| --- | --- |
-| `response-json` | Raw JSON response returned by Drebin451. |
-| `version-id` | Drebin451 version id for the uploaded APK. |
-| `app-id` | Drebin451 app id for the uploaded APK. |
-| `application-id` | Android application id parsed from the APK. |
-| `version-name` | Android versionName parsed from the APK. |
-| `version-code` | Android versionCode parsed from the APK. |
-| `file-name` | File name stored for the uploaded APK. |
-| `file-size-bytes` | Size in bytes of the uploaded APK. |
+Use the publish step's `id` to read outputs. Pass server-provided values through `env` rather than interpolating them directly into shell code.
 
-## API Contract
-
-The action streams the raw APK body over HTTP/2, allowing APKs up to Drebin451's 1 GiB limit without buffering the whole file in Node.js memory. Drebin451 enables Cloud Run end-to-end HTTP/2 and its Ktor container accepts cleartext h2c behind Cloud Run's TLS terminator. A custom `upload-url` must likewise support HTTP/2 (or h2c for a local `http://` endpoint); the action deliberately does not fall back to HTTP/1 because that would restore Cloud Run's 32 MiB limit. It sends:
-
-```text
-POST /v1/apps (HTTP/2)
-X-API-Key: <api-key>
-Content-Type: application/vnd.android.package-archive
-Content-Length: <APK bytes>
-X-Apk-File-Name-Base64: <UTF-8 filename encoded as base64>
-X-Upload-Note-Base64: <optional UTF-8 release note encoded as base64>
-
-<raw APK bytes>
+```yaml
+- name: Print uploaded version
+  env:
+    APPLICATION: ${{ steps.drebin451.outputs.application-id }}
+    VERSION: ${{ steps.drebin451.outputs.version-name }}
+    VERSION_ID: ${{ steps.drebin451.outputs.version-id }}
+  run: printf 'Uploaded %s %s (%s)\n' "$APPLICATION" "$VERSION" "$VERSION_ID"
 ```
 
-The Drebin451 API returns the created app version as JSON.
+| Output | Description |
+| --- | --- |
+| `response-json` | Raw AppVersion JSON from the build upload, not the icon response. |
+| `version-id` | Newly created version ID, including after replacement. |
+| `app-id` | Drebin451's internal app ID. |
+| `application-id` | Android application ID or `project:<id>` for a non-APK project. |
+| `version-name` | Android versionName or the non-APK build name. |
+| `version-code` | Android versionCode; `0` for non-APKs even if omitted in JSON. |
+| `file-name` | Stored filename. |
+| `file-size-bytes` | Uploaded file size in bytes. |
+
+## HTTP/2 contract and self-hosting
+
+For a self-hosted instance, set `upload-url: https://api.example.com/v1/apps` to the **final trusted endpoint**. The API key is sent in `X-API-Key` to that endpoint. Redirects are not followed. Use HTTPS; cleartext HTTP/2 (`http://`, h2c) is supported for trusted local testing only. There is no HTTP/1 fallback, to avoid Cloud Run's 32 MiB HTTP/1 limit.
+
+The action streams one raw `POST /v1/apps` with `Content-Length`, `X-API-Key`, and `X-Upload-Note-Base64`. No multipart wrapping. All `-Base64` headers use UTF-8 bytes encoded as standard base64; filename headers contain only the basename.
+
+| Build | `Content-Type` | Additional headers |
+| --- | --- | --- |
+| APK | `application/vnd.android.package-archive` | `X-Apk-File-Name-Base64` |
+| Other | `application/octet-stream` | `X-File-Name-Base64`; optional plain `X-Project-Id`, `X-Project-Name-Base64`, `X-Version-Name-Base64` |
+
+`?keepLatest=true` requires `X-Upload-Policy: keep-latest` in the response. `?replaceVersionId=<UUID>` requires `X-Upload-Policy: replace`. Neither is sent by default. An optional icon uses `POST /v1/apps/{appId}/icon` with raw `application/octet-stream` bytes and no upload policy. Its App JSON is not used as version output.
 
 ## Development
 
-This action is implemented in TypeScript in `src/main.ts` and `src/upload.ts`. The compiled action entrypoint is committed at `dist/index.js`, so workflows that use this action do not need to run `npm install`.
-
-Install dependencies:
+The action uses Node built-ins at runtime. TypeScript compiles the action into `dist/`, with `dist/index.js` as the entrypoint. Workflows do not need to install dependencies.
 
 ```bash
-npm install
-```
-
-Run the HTTP/2 streaming and boundary tests:
-
-```bash
+npm ci
+npm run check
+npm run build
 npm test
 ```
 
-Type-check the source:
-
-```bash
-npm run check
-```
-
-Build the distributable action:
-
-```bash
-npm run build
-```
-
-Commit changes to `src/`, `dist/`, `action.yml`, and `package-lock.json` together when releasing a new version.
+Tests use local HTTP/2 servers and temporary files, including a subprocess running the compiled action. Rebuild before testing changes and include all generated `dist/` files with the source.
 
 ## License
 
